@@ -162,11 +162,18 @@ namespace GARbro.GUI
             CurrentTextInput = null;
         }
 
+        static bool IsSilkyDataEntry (Entry entry)
+        {
+            string extension = Path.GetExtension (entry.Name).ToLowerInvariant();
+            return (extension == ".map" || extension == ".hlg" || extension == ".area")
+                && entry.Size <= 0x100000;
+        }
+
         bool IsPreviewPossible (Entry entry)
         {
             bool isMes = ".mes" == Path.GetExtension (entry.Name).ToLowerInvariant()
                 && entry.Size <= 0xFFFFFF;
-            return "image" == entry.Type || "script" == entry.Type || isMes
+            return "image" == entry.Type || "script" == entry.Type || isMes || IsSilkyDataEntry (entry)
                 || (string.IsNullOrEmpty (entry.Type) && entry.Size < 0x100000);
         }
 
@@ -180,7 +187,7 @@ namespace GARbro.GUI
                 ResetPreviewPane();
                 return;
             }
-            if ("image" != entry.Type)
+            if (IsSilkyDataEntry (entry) || "image" != entry.Type)
                 LoadPreviewText (m_current_preview);
             else if (!m_preview_worker.IsBusy)
                 m_preview_worker.RunWorkerAsync (m_current_preview);
@@ -209,7 +216,8 @@ namespace GARbro.GUI
             try
             {
                 binary = VFS.OpenBinaryStream (preview.Entry);
-                bool isMes = ".mes" == Path.GetExtension (preview.Entry.Name).ToLowerInvariant();
+                string extension = Path.GetExtension (preview.Entry.Name).ToLowerInvariant();
+                bool isMes = ".mes" == extension;
                 if (isMes)
                 {
                     // A zero-message MES is a code/resource loader, not a dialogue
@@ -227,6 +235,15 @@ namespace GARbro.GUI
                             EncodingChoice.SelectedItem = Encoding.UTF8;
                         }
                     }
+                }
+                else if (extension == ".map" || extension == ".hlg" || extension == ".area")
+                {
+                    // Silky data.arc resources are binary tables, not plain text.
+                    // Decode only formats whose structures are validated below;
+                    // this is a read-only preview and does not change extraction.
+                    file = SilkyDataFilePreview.TryCreate (binary, extension);
+                    if (null != file)
+                        EncodingChoice.SelectedItem = Encoding.UTF8;
                 }
                 if (null == file)
                 {
@@ -847,6 +864,240 @@ namespace GARbro.GUI
                 throw new EndOfStreamException();
             return ((uint)data[offset] << 24) | ((uint)data[offset + 1] << 16) |
                    ((uint)data[offset + 2] << 8) | data[offset + 3];
+        }
+    }
+
+    /// <summary>
+    /// Read-only text/structure preview for Silky AI6WIN data.arc members.
+    /// MAP uses an ID/offset table followed by NUL-terminated UTF-16LE strings.
+    /// HLG uses three interleaved UTF-8 strings per record (Japanese, English,
+    /// Simplified Chinese). AREA is displayed only as raw 20-byte records; the
+    /// meanings of those five DWORD fields have not yet been established.
+    /// This helper does not participate in extraction, translation or packing.
+    /// </summary>
+    internal static class SilkyDataFilePreview
+    {
+        const int MaxPreviewBytes = 0x100000;
+        const uint MaxRecords = 0x10000;
+        static readonly Encoding Utf8 = new UTF8Encoding (false, true);
+        static readonly Encoding Utf16LE = new UnicodeEncoding (false, false, true);
+
+        internal static Stream TryCreate (IBinaryStream binary, string extension)
+        {
+            if (null == binary || string.IsNullOrEmpty (extension))
+                return null;
+            Stream input = binary.AsStream;
+            if (null == input || !input.CanSeek || input.Length < 4 || input.Length > MaxPreviewBytes)
+                return null;
+
+            long oldPosition = input.Position;
+            try
+            {
+                input.Position = 0;
+                byte[] data;
+                using (var copy = new MemoryStream())
+                {
+                    input.CopyTo (copy);
+                    data = copy.ToArray();
+                }
+
+                string text;
+                if (extension == ".map")
+                    text = BuildMapPreview (data);
+                else if (extension == ".hlg")
+                    text = BuildHlgPreview (data);
+                else if (extension == ".area")
+                    text = BuildAreaPreview (data);
+                else
+                    return null;
+
+                if (null == text)
+                    return null;
+                byte[] bytes = Utf8.GetBytes (text);
+                return new MemoryStream (bytes, false);
+            }
+            catch (DecoderFallbackException)
+            {
+                return null;
+            }
+            catch (InvalidDataException)
+            {
+                return null;
+            }
+            finally
+            {
+                input.Position = oldPosition;
+            }
+        }
+
+        static string BuildMapPreview (byte[] data)
+        {
+            if (data.Length < 4)
+                return null;
+            uint count = ReadUInt32LE (data, 0);
+            long tableEnd = 4L + (long)count * 8;
+            if (count == 0 || count > MaxRecords || tableEnd > data.Length)
+                return null;
+
+            var entries = new List<MapEntry> ((int)count);
+            for (uint i = 0; i < count; ++i)
+            {
+                int recordOffset = checked (4 + (int)i * 8);
+                uint id = ReadUInt32LE (data, recordOffset);
+                uint stringOffset = ReadUInt32LE (data, recordOffset + 4);
+                if (stringOffset < tableEnd || stringOffset > data.Length - 2 || 0 != (stringOffset & 1))
+                    return null;
+
+                int end = (int)stringOffset;
+                while (end <= data.Length - 2 && (data[end] != 0 || data[end + 1] != 0))
+                    end += 2;
+                if (end > data.Length - 2)
+                    return null;
+
+                int length = end - (int)stringOffset;
+                if (0 != (length & 1))
+                    return null;
+                string value = Utf16LE.GetString (data, (int)stringOffset, length);
+                entries.Add (new MapEntry { Id = id, Offset = stringOffset, Value = value });
+            }
+
+            var output = new StringBuilder();
+            output.AppendLine ("GARbro Silky MAP 字串表唯讀預覽 v1");
+            output.AppendFormat ("項目數：{0}\n", count);
+            output.AppendLine ("編碼：UTF-16LE；索引順序與原始 ID 保留。");
+            output.AppendLine ("注意：此預覽不提供 MAP 回填／重建功能。");
+            output.AppendLine();
+            foreach (MapEntry entry in entries)
+            {
+                output.AppendFormat ("[{0}] ID={1} OFFSET=0x{2:X8}\n",
+                    entry.Id.ToString ("D6", CultureInfo.InvariantCulture),
+                    entry.Id.ToString (CultureInfo.InvariantCulture), entry.Offset);
+                output.Append ("T=").AppendLine (EscapeValue (entry.Value));
+            }
+            return output.ToString();
+        }
+
+        sealed class MapEntry
+        {
+            public uint Id;
+            public uint Offset;
+            public string Value;
+        }
+
+        static string BuildHlgPreview (byte[] data)
+        {
+            if (data.Length < 4)
+                return null;
+            uint count = ReadUInt32LE (data, 0);
+            long tableEnd = 4L + (long)count * 12;
+            if (count == 0 || count > MaxRecords || tableEnd > data.Length)
+                return null;
+
+            var entries = new HlgEntry[(int)count];
+            for (uint i = 0; i < count; ++i)
+            {
+                var entry = new HlgEntry();
+                string[] values = new string[3];
+                for (int language = 0; language < 3; ++language)
+                {
+                    int offsetField = checked (4 + ((int)i * 3 + language) * 4);
+                    uint stringOffset = ReadUInt32LE (data, offsetField);
+                    if (stringOffset < tableEnd || stringOffset >= data.Length)
+                        return null;
+
+                    int end = (int)stringOffset;
+                    while (end < data.Length && data[end] != 0)
+                        ++end;
+                    if (end >= data.Length)
+                        return null;
+                    values[language] = Utf8.GetString (data, (int)stringOffset, end - (int)stringOffset);
+                }
+                entry.Japanese = values[0];
+                entry.English = values[1];
+                entry.Chinese = values[2];
+                entries[(int)i] = entry;
+            }
+
+            var output = new StringBuilder();
+            output.AppendLine ("GARbro Silky HLG 多語言字串唯讀預覽 v1");
+            output.AppendFormat ("項目數：{0}\n", count);
+            output.AppendLine ("字串順序：日文／英文／簡體中文；編碼：UTF-8。");
+            output.AppendLine ("注意：此預覽不提供 HLG 回填／重建功能。");
+            output.AppendLine();
+            for (int i = 0; i < entries.Length; ++i)
+            {
+                output.AppendFormat ("[{0:D6}]\n", i);
+                output.Append ("JA=").AppendLine (EscapeValue (entries[i].Japanese));
+                output.Append ("EN=").AppendLine (EscapeValue (entries[i].English));
+                output.Append ("ZH=").AppendLine (EscapeValue (entries[i].Chinese));
+            }
+            return output.ToString();
+        }
+
+        sealed class HlgEntry
+        {
+            public string Japanese;
+            public string English;
+            public string Chinese;
+        }
+
+        static string BuildAreaPreview (byte[] data)
+        {
+            if (data.Length < 4)
+                return null;
+            uint count = ReadUInt32LE (data, 0);
+            long expectedLength = 4L + (long)count * 20;
+            if (count > MaxRecords || expectedLength != data.Length)
+                return null;
+
+            var output = new StringBuilder();
+            output.AppendLine ("GARbro Silky AREA 原始記錄唯讀預覽 v1");
+            output.AppendFormat ("記錄數：{0}\n", count);
+            output.AppendLine ("每筆 20 bytes，拆為 5 個 little-endian DWORD。");
+            output.AppendLine ("欄位語意尚未確認，以下只顯示原始值，不推定座標或資源索引。");
+            output.AppendLine();
+            for (uint i = 0; i < count; ++i)
+            {
+                int recordOffset = checked (4 + (int)i * 20);
+                output.AppendFormat ("[{0:D6}] OFFSET=0x{1:X8}", i, recordOffset);
+                for (int field = 0; field < 5; ++field)
+                {
+                    uint value = ReadUInt32LE (data, recordOffset + field * 4);
+                    output.AppendFormat ("  DWORD{0}=0x{1:X8}", field, value);
+                }
+                output.AppendLine();
+            }
+            return output.ToString();
+        }
+
+        static string EscapeValue (string value)
+        {
+            var output = new StringBuilder (value.Length);
+            foreach (char c in value)
+            {
+                switch (c)
+                {
+                case '\\': output.Append ("\\\\"); break;
+                case '\r': output.Append ("\\r"); break;
+                case '\n': output.Append ("\\n"); break;
+                case '\t': output.Append ("\\t"); break;
+                default:
+                    if (char.IsControl (c))
+                        output.AppendFormat (CultureInfo.InvariantCulture, "\\u{0:X4}", (int)c);
+                    else
+                        output.Append (c);
+                    break;
+                }
+            }
+            return output.ToString();
+        }
+
+        static uint ReadUInt32LE (byte[] data, int offset)
+        {
+            if (null == data || offset < 0 || offset > data.Length - 4)
+                throw new InvalidDataException ("Silky data resource has an incomplete 32-bit field.");
+            return (uint)data[offset] | ((uint)data[offset + 1] << 8) |
+                   ((uint)data[offset + 2] << 16) | ((uint)data[offset + 3] << 24);
         }
     }
 }
