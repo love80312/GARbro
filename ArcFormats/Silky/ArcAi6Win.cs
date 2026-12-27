@@ -1,8 +1,7 @@
 //! \file       ArcAi6Win.cs
-//! \date       Sat Nov 28 12:44:51 2015
-//! \brief      Ai6Win engine resource archive
+//! \brief      AI6WIN and Silky variable-index archives, plus Silky MES scripts.
 //
-// Copyright (C) 2015 by morkt
+// Copyright (C) 2015-2018 by morkt
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy
 // of this software and associated documentation files (the "Software"), to
@@ -22,184 +21,1900 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 // IN THE SOFTWARE.
 //
+//
+// This file follows GARbro's existing ArchiveFormat / ScriptFormat extension
+// points.  The fixed-width AI6WIN index and variable-width Silky index remain
+// separate formats because their headers and name encodings are different.
 
 using System;
 using System.Collections.Generic;
 using System.ComponentModel.Composition;
 using System.IO;
 using System.Linq;
+using System.Text;
+using GameRes;
 using GameRes.Compression;
-using GameRes.Formats.Strings;
 using GameRes.Utility;
+using GameRes.Formats.Strings;
 
 namespace GameRes.Formats.Silky
 {
     [Export(typeof(ArchiveFormat))]
     public class Ai6Opener : ArchiveFormat
     {
-        public override string         Tag { get { return "ARC/AI6WIN"; } }
+        const int NameFieldSize = 260;
+        const int RecordSize = NameFieldSize + 12;
+
+        public override string Tag { get { return "ARC/AI6WIN"; } }
         public override string Description { get { return "AI6WIN engine resource archive"; } }
-        public override uint     Signature { get { return 0; } }
-        public override bool  IsHierarchic { get { return true; } }
-        public override bool      CanWrite { get { return true; } }
+        public override uint Signature { get { return 0; } }
+        public override bool IsHierarchic { get { return true; } }
+        public override bool CanWrite { get { return true; } }
 
         public Ai6Opener ()
         {
-            Extensions = new string[] { "arc" };
+            Extensions = new[] { "arc" };
         }
 
         public override ArcFile TryOpen (ArcView file)
         {
+            if (file.MaxOffset < 4)
+                return null;
+
             int count = file.View.ReadInt32 (0);
             if (!IsSaneCount (count))
                 return null;
-            long index_offset = 4;
-            uint index_size = (uint)(count * (0x104 + 12));
-            if (index_size > file.View.Reserve (index_offset, index_size))
+
+            long indexEnd = 4L + (long)count * RecordSize;
+            if (indexEnd > file.MaxOffset)
                 return null;
-            var name_buffer = new byte[0x104];
-            var dir = new List<Entry>();
+
+            var dir = new List<Entry> (count);
+            var record = new byte[RecordSize];
+            long indexOffset = 4;
             for (int i = 0; i < count; ++i)
             {
-                file.View.Read (index_offset, name_buffer, 0, (uint)name_buffer.Length);
-                int name_length = Array.IndexOf<byte> (name_buffer, 0);
-                if (0 == name_length)
+                if (file.View.Read (indexOffset, record, 0, RecordSize) != RecordSize)
                     return null;
-                if (-1 == name_length)
-                    name_length = name_buffer.Length;
-                byte key = (byte)(name_length+1);
-                for (int j = 0; j < name_length; ++j)
-                {
-                    name_buffer[j] -= key--;
-                    char c = (char)name_buffer[j];
-                    if (VFS.InvalidFileNameChars.Contains (c) && c != '/')
-                        return null;
-                }
-                var name = Encodings.cp932.GetString (name_buffer, 0, name_length);
-                index_offset += 0x104;
+
+                string name = SilkyArchiveValidation.DecodeFixedName (record, NameFieldSize);
+                if (null == name)
+                    return null;
+
+                uint packedSize = SilkyArchiveValidation.ReadUInt32BE (record, NameFieldSize);
+                uint unpackedSize = SilkyArchiveValidation.ReadUInt32BE (record, NameFieldSize + 4);
+                uint dataOffset = SilkyArchiveValidation.ReadUInt32BE (record, NameFieldSize + 8);
+                if (!SilkyArchiveValidation.IsValidEntryRange (file, indexEnd, dataOffset, packedSize, unpackedSize))
+                    return null;
+
                 var entry = FormatCatalog.Instance.Create<PackedEntry> (name);
-                entry.Size          = Binary.BigEndian (file.View.ReadUInt32 (index_offset));
-                entry.UnpackedSize  = Binary.BigEndian (file.View.ReadUInt32 (index_offset+4));
-                entry.Offset        = Binary.BigEndian (file.View.ReadUInt32 (index_offset+8));
-                if (entry.Offset < index_size+4 || !entry.CheckPlacement (file.MaxOffset))
-                    return null;
-                entry.IsPacked = entry.Size != entry.UnpackedSize;
+                entry.Offset = dataOffset;
+                entry.Size = packedSize;
+                entry.UnpackedSize = unpackedSize;
+                entry.IsPacked = packedSize != unpackedSize;
                 dir.Add (entry);
-                index_offset += 12;
+                indexOffset += RecordSize;
             }
+            if (!SilkyArchiveValidation.ValidateDirectory (dir))
+                return null;
             return new ArcFile (file, this, dir);
         }
 
         public override Stream OpenEntry (ArcFile arc, Entry entry)
         {
-            var pent = entry as PackedEntry;
-            if (null == pent || !pent.IsPacked)
+            var packed = entry as PackedEntry;
+            if (null == packed || !packed.IsPacked)
                 return base.OpenEntry (arc, entry);
-            var input = arc.File.CreateStream (entry.Offset, entry.Size);
-            return new LzssStream (input);
+
+            var input = arc.File.CreateStream (entry.Offset, entry.Size, entry.Name);
+            try
+            {
+                return new SilkyLimitedStream (new LzssStream (input), packed.UnpackedSize);
+            }
+            catch
+            {
+                input.Dispose();
+                throw;
+            }
         }
 
         public override void Create (Stream output, IEnumerable<Entry> list, ResourceOptions options, EntryCallback callback)
         {
-            int count = list.Count ();
-            if (0 == count)
-                throw new InvalidOperationException ("Archive is empty");
+            SilkyAi6ArcWriter.Create (output, list, false, callback);
+        }
+    }
 
-            uint index_size = (uint)(count * (0x104 + 12));
-            uint data_offset = 4 + index_size;
+    /// <summary>
+    /// Silky AI6WIN ARC variant.  Unlike ARC/AI6WIN, its first DWORD is the
+    /// byte length of a variable-size index, not the number of members.
+    /// </summary>
+    [Export(typeof(ArchiveFormat))]
+    [ExportMetadata ("Priority", 10)]
+    public class SilkyAi6Opener : ArchiveFormat
+    {
+        public override string Tag { get { return "ARC/AI6WIN-SILKY"; } }
+        public override string Description { get { return "Silky Engine AI6WIN variable-index archive"; } }
+        public override uint Signature { get { return 0; } }
+        public override bool IsHierarchic { get { return true; } }
+        public override bool CanWrite { get { return true; } }
 
-            if (null != callback)
-                callback (count + 1, null, null);
+        public SilkyAi6Opener ()
+        {
+            Extensions = new[] { "arc" };
+        }
 
-            var entries = new List<IndexEntry> (count);
-            uint current_offset = data_offset;
-            int callback_count = 0;
+        public override ArcFile TryOpen (ArcView file)
+        {
+            if (file.MaxOffset < 4)
+                return null;
 
-            foreach (var entry in list)
+            uint indexSize = SilkyArchiveValidation.ReadUInt32LE (file, 0);
+            if (indexSize < 14 || indexSize > file.MaxOffset - 4)
+                return null;
+
+            long indexEnd = 4L + indexSize;
+            long indexOffset = 4;
+            var dir = new List<Entry>();
+            while (indexOffset < indexEnd)
             {
-                if (null != callback)
-                    callback (callback_count++, entry, arcStrings.MsgAddingFile);
+                if (indexEnd - indexOffset < 14)
+                    return null;
 
-                string name = entry.Name;
-                if (name.Contains ("\\"))
-                    name = name.Replace ("\\", "/");
+                int nameLength = file.View.ReadByte (indexOffset++);
+                if (nameLength <= 0 || indexEnd - indexOffset < nameLength + 12)
+                    return null;
 
-                try
-                {
-                    long file_size = 0;
-                    using (var input = File.OpenRead (entry.Name))
-                    {
-                        file_size = input.Length;
-                    }
+                var encodedName = new byte[nameLength];
+                if (file.View.Read (indexOffset, encodedName, 0, (uint)nameLength) != nameLength)
+                    return null;
+                indexOffset += nameLength;
 
-                    if (file_size > uint.MaxValue)
-                        throw new FileLoadException ("File is too large for this format.");
+                string name = SilkyArchiveValidation.DecodeVariableName (encodedName);
+                if (null == name)
+                    return null;
 
-                    var index_entry = new IndexEntry
-                    {
-                        SourcePath = entry.Name,
-                        ArchiveName = name,
-                        Size = (uint)file_size,
-                        UnpackedSize = (uint)file_size,
-                        Offset = current_offset
-                    };
+                uint packedSize = SilkyArchiveValidation.ReadUInt32BE (file, indexOffset);
+                uint unpackedSize = SilkyArchiveValidation.ReadUInt32BE (file, indexOffset + 4);
+                uint dataOffset = SilkyArchiveValidation.ReadUInt32BE (file, indexOffset + 8);
+                indexOffset += 12;
 
-                    entries.Add (index_entry);
-                    current_offset += (uint)file_size;
-                }
-                catch (Exception X)
-                {
-                    // 修复点：此处改用硬编码字符串或尝试 MsgFileError
-                    throw new InvalidFileName (entry.Name, "Error opening file", X);
-                }
+                if (!SilkyArchiveValidation.IsValidEntryRange (file, indexEnd, dataOffset, packedSize, unpackedSize))
+                    return null;
+                if (dir.Count >= 0x40000)
+                    return null;
+
+                var entry = FormatCatalog.Instance.Create<PackedEntry> (name);
+                entry.Offset = dataOffset;
+                entry.Size = packedSize;
+                entry.UnpackedSize = unpackedSize;
+                entry.IsPacked = packedSize != unpackedSize;
+                dir.Add (entry);
             }
 
-            if (null != callback)
-                callback (callback_count++, null, arcStrings.MsgWritingIndex);
+            if (indexOffset != indexEnd || !ArchiveFormat.IsSaneCount (dir.Count) ||
+                !SilkyArchiveValidation.ValidateDirectory (dir))
+                return null;
+            return new ArcFile (file, this, dir);
+        }
 
-            using (var writer = new BinaryWriter (output))
+        public override Stream OpenEntry (ArcFile arc, Entry entry)
+        {
+            var packed = entry as PackedEntry;
+            if (null == packed || !packed.IsPacked)
+                return base.OpenEntry (arc, entry);
+
+            var input = arc.File.CreateStream (entry.Offset, entry.Size, entry.Name);
+            try
             {
-                writer.Write ((uint)count);
+                return new SilkyLimitedStream (new LzssStream (input), packed.UnpackedSize);
+            }
+            catch
+            {
+                input.Dispose();
+                throw;
+            }
+        }
 
-                foreach (var entry in entries)
+        public override void Create (Stream output, IEnumerable<Entry> list, ResourceOptions options, EntryCallback callback)
+        {
+            SilkyAi6ArcWriter.Create (output, list, true, callback);
+        }
+    }
+
+    internal static class SilkyArchiveValidation
+    {
+        static readonly Encoding NameEncoding = Encodings.cp932.WithFatalFallback();
+
+        internal static bool IsValidEntryRange (ArcView file, long indexEnd, uint offset,
+                                                uint packedSize, uint unpackedSize)
+        {
+            // Both the stored range and the decoded range are materialized by
+            // GARbro helpers that use Int32 lengths/capacities.
+            if (packedSize > int.MaxValue || unpackedSize > int.MaxValue)
+                return false;
+            if ((packedSize == 0 && unpackedSize != 0) ||
+                (packedSize != unpackedSize && unpackedSize == 0))
+                return false;
+            if (offset < indexEnd || offset > file.MaxOffset || packedSize > file.MaxOffset - offset)
+                return false;
+            return true;
+        }
+
+        internal static string DecodeFixedName (byte[] record, int fieldSize)
+        {
+            int length = Array.IndexOf<byte> (record, 0, 0, fieldSize);
+            if (length < 0)
+                length = fieldSize;
+            if (0 == length)
+                return null;
+
+            var decoded = new byte[length];
+            for (int i = 0; i < length; ++i)
+            {
+                int key = length - i + 1;
+                decoded[i] = unchecked ((byte)(record[i] - key));
+            }
+            return ValidateName (NameEncoding.GetString (decoded));
+        }
+
+        internal static string DecodeVariableName (byte[] encoded)
+        {
+            var decoded = new byte[encoded.Length];
+            for (int i = encoded.Length - 1; i >= 0; --i)
+                decoded[i] = unchecked ((byte)(encoded[i] + encoded.Length - i));
+            return ValidateName (NameEncoding.GetString (decoded));
+        }
+
+        internal static string ValidateName (string name)
+        {
+            if (string.IsNullOrWhiteSpace (name) || name.IndexOf ('\0') >= 0)
+                return null;
+            name = name.Replace ('\\', '/');
+            if (!ArchiveFormat.IsValidEntryName (name) || name.StartsWith ("/", StringComparison.Ordinal))
+                return null;
+            string[] components = name.Split ('/');
+            foreach (string component in components)
+            {
+                if (component.Length == 0 || component == "." || component == ".." || component.IndexOf (':') >= 0)
+                    return null;
+                foreach (char c in component)
                 {
-                    var name_bytes = Encodings.cp932.GetBytes (entry.ArchiveName);
-                    var name_buf = new byte[0x104];
+                    if (char.IsControl (c) || VFS.InvalidFileNameChars.Contains (c))
+                        return null;
+                }
+            }
+            return name;
+        }
 
-                    int copyLength = Math.Min (name_bytes.Length, name_buf.Length);
-                    Array.Copy (name_bytes, name_buf, copyLength);
+        internal static bool ValidateDirectory (IList<Entry> entries)
+        {
+            // GARbro's archive filesystem is case-insensitive and keeps only
+            // the first entry for a duplicate name. Reject collisions rather
+            // than silently dropping a member. Do not reject shared/overlapping
+            // data ranges: some archive formats legitimately alias stored data.
+            var names = new HashSet<string> (StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in entries)
+            {
+                if (!names.Add (entry.Name))
+                    return false;
+            }
+            return true;
+        }
 
-                    byte key = (byte)(name_bytes.Length + 1);
+        internal static uint ReadUInt32LE (ArcView file, long offset)
+        {
+            byte[] b = file.View.ReadBytes (offset, 4);
+            if (b.Length != 4)
+                throw new InvalidDataException ("Incomplete Silky AI6WIN ARC header.");
+            return (uint)b[0] | ((uint)b[1] << 8) | ((uint)b[2] << 16) | ((uint)b[3] << 24);
+        }
 
-                    for (int i = 0; i < copyLength; ++i)
-                    {
-                        name_buf[i] = (byte)((name_buf[i] + key) & 0xFF);
-                        key--;
-                    }
+        internal static uint ReadUInt32BE (ArcView file, long offset)
+        {
+            byte[] b = file.View.ReadBytes (offset, 4);
+            if (b.Length != 4)
+                throw new InvalidDataException ("Incomplete Silky AI6WIN ARC index.");
+            return ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
+        }
 
-                    writer.Write (name_buf);
-                    writer.Write (Binary.BigEndian (entry.Size));
-                    writer.Write (Binary.BigEndian (entry.UnpackedSize));
-                    writer.Write (Binary.BigEndian (entry.Offset));
+        internal static uint ReadUInt32BE (byte[] data, int offset)
+        {
+            return ((uint)data[offset] << 24) | ((uint)data[offset + 1] << 16) |
+                   ((uint)data[offset + 2] << 8) | data[offset + 3];
+        }
+    }
+
+    internal sealed class SilkyLimitedStream : Stream
+    {
+        readonly Stream m_input;
+        readonly long m_length;
+        long m_remaining;
+        bool m_validated;
+        bool m_disposed;
+
+        public SilkyLimitedStream (Stream input, uint length)
+        {
+            m_input = input;
+            m_length = length;
+            m_remaining = length;
+        }
+
+        public override bool CanRead { get { return !m_disposed && m_input.CanRead; } }
+        public override bool CanSeek { get { return false; } }
+        public override bool CanWrite { get { return false; } }
+        public override long Length { get { return m_length; } }
+        public override long Position
+        {
+            get { return m_length - m_remaining; }
+            set { throw new NotSupportedException(); }
+        }
+
+        public override int Read (byte[] buffer, int offset, int count)
+        {
+            if (m_disposed)
+                throw new ObjectDisposedException (GetType().FullName);
+            if (null == buffer)
+                throw new ArgumentNullException ("buffer");
+            if (offset < 0 || count < 0 || buffer.Length - offset < count)
+                throw new ArgumentOutOfRangeException();
+            if (0 == count)
+                return 0;
+            if (0 == m_remaining)
+            {
+                ValidateEnd();
+                return 0;
+            }
+
+            int read = m_input.Read (buffer, offset, (int)Math.Min ((long)count, m_remaining));
+            if (read <= 0)
+                throw new InvalidDataException ("Silky LZSS stream ended before its declared unpacked size.");
+            m_remaining -= read;
+            if (0 == m_remaining)
+                ValidateEnd();
+            return read;
+        }
+
+        void ValidateEnd ()
+        {
+            if (m_validated)
+                return;
+            m_validated = true;
+            if (-1 != m_input.ReadByte())
+                throw new InvalidDataException ("Silky LZSS stream exceeds its declared unpacked size.");
+        }
+
+        public override void Flush () { }
+        public override long Seek (long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+        public override void SetLength (long value) { throw new NotSupportedException(); }
+        public override void Write (byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+
+        protected override void Dispose (bool disposing)
+        {
+            if (!m_disposed)
+            {
+                if (disposing)
+                    m_input.Dispose();
+                m_disposed = true;
+            }
+            base.Dispose (disposing);
+        }
+    }
+
+    internal static class SilkyAi6ArcWriter
+    {
+        const int FixedNameSize = 260;
+        const int FixedRecordSize = FixedNameSize + 12;
+        static readonly Encoding Cp932 = Encodings.cp932.WithFatalFallback();
+
+        sealed class Record
+        {
+            public Entry Source;
+            public string Name;
+            public byte[] NameBytes;
+            public uint PackedSize;
+            public uint UnpackedSize;
+            public uint Offset;
+        }
+
+        internal static void Create (Stream output, IEnumerable<Entry> sourceList, bool variableIndex, EntryCallback callback)
+        {
+            if (null == output || !output.CanWrite || !output.CanSeek)
+                throw new ArgumentException ("AI6WIN ARC creation requires a writable, seekable stream.", "output");
+
+            var allEntries = sourceList.Where (e => null != e).ToList();
+            var byName = new Dictionary<string, Entry> (StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in allEntries)
+            {
+                if (byName.ContainsKey (entry.Name))
+                    throw new InvalidDataException ("Duplicate archive member name: " + entry.Name);
+                byName.Add (entry.Name, entry);
+            }
+
+            var translations = new Dictionary<string, string> (StringComparer.OrdinalIgnoreCase);
+            var sidecars = new HashSet<string> (StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in allEntries)
+            {
+                if (!entry.Name.EndsWith (".mes.txt", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string sourceName = entry.Name.Substring (0, entry.Name.Length - 4);
+                Entry sourceEntry;
+                if (!byName.TryGetValue (sourceName, out sourceEntry))
+                    throw new InvalidDataException ("MES translation file has no original template: " + entry.Name);
+                if (!sourceName.EndsWith (".mes", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException ("Invalid MES translation sidecar: " + entry.Name);
+                translations[sourceEntry.Name] = entry.Name;
+                sidecars.Add (entry.Name);
+            }
+
+            var entries = allEntries.Where (e => !sidecars.Contains (e.Name)).ToList();
+            if (entries.Count == 0)
+                throw new InvalidOperationException ("Archive is empty");
+            if (!ArchiveFormat.IsSaneCount (entries.Count))
+                throw new InvalidDataException ("AI6WIN ARC member count is outside the supported range.");
+
+            var records = new List<Record> (entries.Count);
+            long indexSize = 0;
+            foreach (var entry in entries)
+            {
+                string name = entry.Name.Replace ('\\', '/');
+                if (null == SilkyArchiveValidation.ValidateName (name))
+                    throw new InvalidDataException ("Invalid AI6WIN archive member name: " + entry.Name);
+                byte[] nameBytes;
+                try
+                {
+                    nameBytes = Cp932.GetBytes (name);
+                }
+                catch (EncoderFallbackException X)
+                {
+                    throw new InvalidDataException ("AI6WIN member name cannot be encoded as CP932: " + name, X);
                 }
 
-                foreach (var entry in entries)
+                if (variableIndex)
                 {
-                    using (var input = File.OpenRead (entry.SourcePath))
+                    if (nameBytes.Length > 255)
+                        throw new InvalidDataException ("Silky ARC member name exceeds 255 bytes: " + name);
+                    indexSize += 1 + nameBytes.Length + 12;
+                }
+                else
+                {
+                    if (nameBytes.Length > FixedNameSize)
+                        throw new InvalidDataException ("AI6WIN ARC member name exceeds 260 bytes: " + name);
+                    indexSize += FixedRecordSize;
+                }
+                if (indexSize > uint.MaxValue)
+                    throw new InvalidDataException ("AI6WIN ARC index exceeds the format size limit.");
+                records.Add (new Record { Source = entry, Name = name, NameBytes = nameBytes });
+            }
+
+            long dataOffset = 4 + indexSize;
+            if (dataOffset > uint.MaxValue)
+                throw new InvalidDataException ("AI6WIN ARC index is too large.");
+
+            output.Position = 0;
+            output.SetLength (0);
+            WriteUInt32LE (output, variableIndex ? (uint)indexSize : (uint)records.Count);
+            WriteZeros (output, indexSize);
+            output.Position = dataOffset;
+
+            if (null != callback)
+                callback (records.Count + 1, null, null);
+
+            for (int i = 0; i < records.Count; ++i)
+            {
+                Record record = records[i];
+                if (null != callback)
+                    callback (i, record.Source, arcStrings.MsgAddingFile);
+
+                long start = output.Position;
+                if (start > uint.MaxValue)
+                    throw new InvalidDataException ("AI6WIN ARC exceeds its 4 GiB offset limit.");
+                record.Offset = (uint)start;
+
+                string translationPath;
+                byte[] data = null;
+                if (translations.TryGetValue (record.Source.Name, out translationPath))
+                {
+                    byte[] original = ReadMemberBytes (record.Source.Name, record.Name);
+                    string translatedText = File.ReadAllText (translationPath, new UTF8Encoding (false, true));
+                    data = SilkyMesScriptFormat.CompileToBytes (original, translatedText);
+                }
+
+                string extension = Path.GetExtension (record.Name).TrimStart ('.').ToLowerInvariant();
+                bool shouldCompress = ShouldCompress (extension, variableIndex);
+                if (null != data || shouldCompress)
+                {
+                    if (null == data)
+                        data = ReadMemberBytes (record.Source.Name, record.Name);
+                    byte[] packed = shouldCompress ? SilkyLzssEncoder.Compress (data) : data;
+                    if (shouldCompress && packed.Length < data.Length)
+                    {
+                        output.Write (packed, 0, packed.Length);
+                        record.PackedSize = (uint)packed.Length;
+                        record.UnpackedSize = (uint)data.Length;
+                    }
+                    else
+                    {
+                        output.Write (data, 0, data.Length);
+                        record.PackedSize = (uint)data.Length;
+                        record.UnpackedSize = (uint)data.Length;
+                    }
+                }
+                else
+                {
+                    using (var input = File.OpenRead (record.Source.Name))
                     {
                         input.CopyTo (output);
+                        long copied = output.Position - start;
+                        if (copied > uint.MaxValue)
+                            throw new InvalidDataException ("AI6WIN ARC member exceeds the 4 GiB size limit: " + record.Name);
+                        record.PackedSize = record.UnpackedSize = (uint)copied;
                     }
+                }
+
+                if (output.Position > uint.MaxValue)
+                    throw new InvalidDataException ("AI6WIN ARC exceeds its 4 GiB offset limit.");
+            }
+
+            long archiveEnd = output.Position;
+            output.Position = 4;
+            foreach (Record record in records)
+            {
+                if (variableIndex)
+                {
+                    output.WriteByte ((byte)record.NameBytes.Length);
+                    WriteVariableName (output, record.NameBytes);
+                }
+                else
+                {
+                    WriteFixedName (output, record.NameBytes);
+                }
+                WriteUInt32BE (output, record.PackedSize);
+                WriteUInt32BE (output, record.UnpackedSize);
+                WriteUInt32BE (output, record.Offset);
+            }
+            if (null != callback)
+                callback (records.Count, null, arcStrings.MsgWritingIndex);
+            output.Position = archiveEnd;
+        }
+
+        static byte[] ReadMemberBytes (string path, string archiveName)
+        {
+            var info = new FileInfo (path);
+            if (info.Length > int.MaxValue)
+                throw new InvalidDataException ("Compressed AI6WIN member exceeds the supported in-memory limit: " + archiveName);
+            return File.ReadAllBytes (path);
+        }
+
+        static bool ShouldCompress (string extension, bool variableIndex)
+        {
+            if (variableIndex)
+                return extension == "mes" || extension == "lib" || extension == "area" ||
+                       extension == "bin" || extension == "brt";
+            return extension == "mes" || extension == "lib" || extension == "area" ||
+                   extension == "ax" || extension == "bin" || extension == "mov";
+        }
+
+        static void WriteFixedName (Stream output, byte[] nameBytes)
+        {
+            var field = new byte[FixedNameSize];
+            for (int i = 0; i < nameBytes.Length; ++i)
+            {
+                int key = nameBytes.Length - i + 1;
+                field[i] = unchecked ((byte)(nameBytes[i] + key));
+                if (0 == field[i])
+                    throw new InvalidDataException ("AI6WIN fixed-width filename cannot contain an encoded null byte: " + Encodings.cp932.GetString (nameBytes));
+            }
+            output.Write (field, 0, field.Length);
+        }
+
+        static void WriteVariableName (Stream output, byte[] nameBytes)
+        {
+            for (int i = 0; i < nameBytes.Length; ++i)
+            {
+                int key = nameBytes.Length - i;
+                output.WriteByte (unchecked ((byte)(nameBytes[i] - key)));
+            }
+        }
+
+        static void WriteZeros (Stream output, long count)
+        {
+            var zeros = new byte[0x4000];
+            while (count > 0)
+            {
+                int chunk = (int)Math.Min ((long)zeros.Length, count);
+                output.Write (zeros, 0, chunk);
+                count -= chunk;
+            }
+        }
+
+        static void WriteUInt32LE (Stream output, uint value)
+        {
+            output.WriteByte ((byte)value);
+            output.WriteByte ((byte)(value >> 8));
+            output.WriteByte ((byte)(value >> 16));
+            output.WriteByte ((byte)(value >> 24));
+        }
+
+        static void WriteUInt32BE (Stream output, uint value)
+        {
+            output.WriteByte ((byte)(value >> 24));
+            output.WriteByte ((byte)(value >> 16));
+            output.WriteByte ((byte)(value >> 8));
+            output.WriteByte ((byte)value);
+        }
+    }
+
+    internal static class SilkyLzssEncoder
+    {
+        const int WindowSize = 0x1000;
+        const int MaxMatch = 18;
+        const int MinMatch = 3;
+        const int InitialPosition = 0xFEE;
+
+        sealed class PositionList
+        {
+            public readonly List<int> Items = new List<int>();
+            public int First;
+        }
+
+        internal static byte[] Compress (byte[] input)
+        {
+            if (null == input)
+                throw new ArgumentNullException ("input");
+            if (input.Length == 0)
+                return new byte[0];
+
+            var output = new MemoryStream (input.Length);
+            var index = new Dictionary<int, PositionList>();
+            int position = 0;
+            while (position < input.Length)
+            {
+                long controlPosition = output.Position;
+                output.WriteByte (0);
+                byte control = 0;
+
+                for (int bit = 1; bit <= 0x80 && position < input.Length; bit <<= 1)
+                {
+                    int matchPosition;
+                    int matchLength;
+                    FindMatch (input, position, index, out matchPosition, out matchLength);
+                    int consumed;
+                    if (matchLength >= MinMatch)
+                    {
+                        int ringPosition = (InitialPosition + matchPosition) & (WindowSize - 1);
+                        output.WriteByte ((byte)ringPosition);
+                        output.WriteByte ((byte)(((ringPosition >> 4) & 0xF0) | (matchLength - MinMatch)));
+                        consumed = matchLength;
+                    }
+                    else
+                    {
+                        control |= (byte)bit;
+                        output.WriteByte (input[position]);
+                        consumed = 1;
+                    }
+
+                    for (int i = 0; i < consumed; ++i)
+                        AddPosition (input, position + i, index);
+                    position += consumed;
+                }
+
+                long end = output.Position;
+                output.Position = controlPosition;
+                output.WriteByte (control);
+                output.Position = end;
+            }
+            return output.ToArray();
+        }
+
+        static void FindMatch (byte[] input, int position, Dictionary<int, PositionList> index,
+                               out int matchPosition, out int matchLength)
+        {
+            matchPosition = -1;
+            matchLength = 0;
+            if (position + MinMatch > input.Length)
+                return;
+            int key = MakeKey (input, position);
+            PositionList list;
+            if (!index.TryGetValue (key, out list))
+                return;
+
+            int maximum = Math.Min (MaxMatch, input.Length - position);
+            for (int i = list.Items.Count - 1; i >= list.First; --i)
+            {
+                int candidate = list.Items[i];
+                int distance = position - candidate;
+                if (distance <= 0)
+                    continue;
+                if (distance > WindowSize)
+                    break;
+
+                int length = 0;
+                while (length < maximum && input[candidate + length] == input[position + length])
+                    ++length;
+                if (length > matchLength)
+                {
+                    matchPosition = candidate;
+                    matchLength = length;
+                    if (length == maximum)
+                        break;
                 }
             }
         }
 
-        private class IndexEntry
+        static void AddPosition (byte[] input, int position, Dictionary<int, PositionList> index)
         {
-            public string SourcePath { get; set; }
-            public string ArchiveName { get; set; }
-            public uint Size { get; set; }
-            public uint UnpackedSize { get; set; }
-            public uint Offset { get; set; }
+            if (position + MinMatch > input.Length)
+                return;
+            int key = MakeKey (input, position);
+            PositionList list;
+            if (!index.TryGetValue (key, out list))
+            {
+                list = new PositionList();
+                index.Add (key, list);
+            }
+            list.Items.Add (position);
+            int minimum = position - WindowSize;
+            while (list.First < list.Items.Count && list.Items[list.First] < minimum)
+                ++list.First;
+            if (list.First > 256 && list.First * 2 > list.Items.Count)
+            {
+                list.Items.RemoveRange (0, list.First);
+                list.First = 0;
+            }
+        }
+
+        static int MakeKey (byte[] input, int position)
+        {
+            return (input[position] << 16) | (input[position + 1] << 8) | input[position + 2];
+        }
+    }
+
+    /// <summary>
+    /// Limits LZSS output to the unpacked size recorded in the ARC index and
+    /// detects both short and oversized decoded members.
+    /// </summary>
+    internal sealed class SilkyLimitedStream : Stream
+    {
+        readonly Stream m_input;
+        readonly long m_length;
+        long m_remaining;
+        bool m_checkedEnd;
+        bool m_disposed;
+
+        public SilkyLimitedStream (Stream input, uint length)
+        {
+            m_input = input;
+            m_length = length;
+            m_remaining = length;
+        }
+
+        public override bool CanRead { get { return !m_disposed && m_input.CanRead; } }
+        public override bool CanSeek { get { return false; } }
+        public override bool CanWrite { get { return false; } }
+        public override long Length { get { return m_length; } }
+        public override long Position
+        {
+            get { return m_length - m_remaining; }
+            set { throw new NotSupportedException(); }
+        }
+
+        public override int Read (byte[] buffer, int offset, int count)
+        {
+            if (m_disposed)
+                throw new ObjectDisposedException (GetType().FullName);
+            if (null == buffer)
+                throw new ArgumentNullException ("buffer");
+            if (offset < 0 || count < 0 || buffer.Length - offset < count)
+                throw new ArgumentOutOfRangeException();
+            if (0 == count)
+                return 0;
+            if (0 == m_remaining)
+            {
+                CheckEnd();
+                return 0;
+            }
+
+            int read = m_input.Read (buffer, offset, (int)Math.Min ((long)count, m_remaining));
+            if (read <= 0)
+                throw new InvalidDataException ("Silky LZSS data ended before its declared unpacked size.");
+            m_remaining -= read;
+            if (0 == m_remaining)
+                CheckEnd();
+            return read;
+        }
+
+        void CheckEnd ()
+        {
+            if (m_checkedEnd)
+                return;
+            m_checkedEnd = true;
+            if (-1 != m_input.ReadByte())
+                throw new InvalidDataException ("Silky LZSS data exceeds its declared unpacked size.");
+        }
+
+        public override void Flush () { }
+        public override long Seek (long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+        public override void SetLength (long value) { throw new NotSupportedException(); }
+        public override void Write (byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+
+        protected override void Dispose (bool disposing)
+        {
+            if (!m_disposed)
+            {
+                if (disposing)
+                    m_input.Dispose();
+                m_disposed = true;
+            }
+            base.Dispose (disposing);
+        }
+    }
+
+    internal enum SilkyMesDialect
+    {
+        Plus,
+        Ai6Win,
+    }
+
+    internal enum SilkyMesSpanType
+    {
+        Name,
+        Message,
+    }
+
+    internal sealed class SilkyMesSpan
+    {
+        public int Offset;
+        public int Length;
+        public SilkyMesSpanType Type;
+        public int MessageIndex = -1;
+    }
+
+    internal sealed class SilkyMesMessage
+    {
+        public int Id;
+        public bool HasName;
+        public string Name;
+        public string Text;
+    }
+
+    internal sealed class SilkyMesDocument
+    {
+        public byte[] Original;
+        public SilkyMesDialect Dialect;
+        public int CodeOffset;
+        public Encoding TextEncoding;
+        public readonly List<int> LittleEndianAddressOffsets = new List<int>();
+        public readonly List<int> BigEndianAddressOffsets = new List<int>();
+        public readonly List<SilkyMesSpan> Spans = new List<SilkyMesSpan>();
+        public readonly List<SilkyMesMessage> Messages = new List<SilkyMesMessage>();
+    }
+
+    internal sealed class SilkyMesScriptData : ScriptData
+    {
+        public SilkyMesDocument Document;
+        public readonly List<SilkyMesMessage> Messages = new List<SilkyMesMessage>();
+
+        public void AddLine (ScriptLine line)
+        {
+            m_text.Add (line);
+        }
+    }
+
+    /// <summary>
+    /// Read-only preview plus lossless-structure-aware export/import for the
+    /// Silky Engine MES bytecode used inside AI6WIN archives.
+    /// </summary>
+    [Export(typeof(ScriptFormat))]
+    public class SilkyMesScriptFormat : ScriptFormat
+    {
+        const char RubyStartToken = '\uE000';
+        const char RubyEndToken = '\uE001';
+        const string TextHeader = "; GARbro Silky MES text v1";
+        static readonly Encoding Utf8NoBom = new UTF8Encoding (false, true);
+        static readonly Encoding Cp932 = Encodings.cp932.WithFatalFallback();
+
+        public override string Tag { get { return "SILKY/MES"; } }
+        public override string Description { get { return "Silky Engine MES bytecode script"; } }
+        public override uint Signature { get { return 0; } }
+
+        public SilkyMesScriptFormat ()
+        {
+            Extensions = new[] { "mes" };
+        }
+
+        public override bool IsScript (IBinaryStream file)
+        {
+            long oldPosition = file.Position;
+            try
+            {
+                file.Position = 0;
+                ParseDocument (ReadAll (file.AsStream));
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                file.Position = oldPosition;
+            }
+        }
+
+        public override Stream ConvertFrom (IBinaryStream file)
+        {
+            long oldPosition = file.Position;
+            try
+            {
+                file.Position = 0;
+                var document = ParseDocument (ReadAll (file.AsStream));
+                byte[] text = Utf8NoBom.GetBytes (SerializeText (document));
+                var withBom = new byte[Utf8NoBom.GetPreamble().Length + text.Length];
+                Buffer.BlockCopy (Utf8NoBom.GetPreamble(), 0, withBom, 0, Utf8NoBom.GetPreamble().Length);
+                Buffer.BlockCopy (text, 0, withBom, Utf8NoBom.GetPreamble().Length, text.Length);
+                return new BinMemoryStream (withBom, file.Name);
+            }
+            finally
+            {
+                file.Position = oldPosition;
+            }
+        }
+
+        public override Stream ConvertBack (IBinaryStream file)
+        {
+            string textPath = file.Name;
+            if (string.IsNullOrEmpty (textPath) || !textPath.EndsWith (".txt", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException ("Silky MES import requires an exported .MES.txt file beside its original .MES template.");
+            string templatePath = textPath.Substring (0, textPath.Length - 4);
+            if (!File.Exists (templatePath))
+                throw new FileNotFoundException ("The original MES template is required for safe reassembly.", templatePath);
+
+            long oldPosition = file.Position;
+            try
+            {
+                file.Position = 0;
+                string text = ReadUtf8Text (file.AsStream);
+                byte[] original = File.ReadAllBytes (templatePath);
+                byte[] rebuilt = CompileToBytes (original, text);
+                return new BinMemoryStream (rebuilt, templatePath);
+            }
+            finally
+            {
+                file.Position = oldPosition;
+            }
+        }
+
+        public override ScriptData Read (string name, Stream file)
+        {
+            long oldPosition = file.CanSeek ? file.Position : 0;
+            try
+            {
+                var document = ParseDocument (ReadAll (file));
+                var result = new SilkyMesScriptData { Document = document };
+                foreach (var message in document.Messages)
+                {
+                    var copy = new SilkyMesMessage
+                    {
+                        Id = message.Id,
+                        HasName = message.HasName,
+                        Name = message.Name,
+                        Text = message.Text,
+                    };
+                    result.Messages.Add (copy);
+                    result.AddLine (new ScriptLine { Id = (uint)copy.Id, Text = copy.Text });
+                }
+                return result;
+            }
+            finally
+            {
+                if (file.CanSeek)
+                    file.Position = oldPosition;
+            }
+        }
+
+        public override void Write (Stream file, ScriptData script)
+        {
+            var data = script as SilkyMesScriptData;
+            if (null == data || null == data.Document)
+                throw new InvalidDataException ("Script data was not created by the Silky MES reader.");
+            var lines = data.TextLines.ToList();
+            if (lines.Count != data.Messages.Count)
+                throw new InvalidDataException ("MES script line count changed.");
+            var messages = new List<SilkyMesMessage> (data.Messages.Count);
+            for (int i = 0; i < lines.Count; ++i)
+            {
+                if (lines[i].Id != (uint)i)
+                    throw new InvalidDataException ("MES script line order changed at record " + i + ".");
+                var original = data.Messages[i];
+                messages.Add (new SilkyMesMessage
+                {
+                    Id = original.Id,
+                    HasName = original.HasName,
+                    Name = original.Name,
+                    Text = lines[i].Text,
+                });
+            }
+            byte[] rebuilt = CompileDocument (data.Document, messages);
+            file.Write (rebuilt, 0, rebuilt.Length);
+        }
+
+        internal static byte[] CompileToBytes (byte[] original, string translatedText)
+        {
+            var document = ParseDocument (original);
+            var messages = ParseText (translatedText, document.Messages);
+            string normalized = SerializeText (document);
+            if (string.Equals (normalized, NormalizeLineEndings (translatedText), StringComparison.Ordinal))
+                return (byte[])original.Clone();
+            return CompileDocument (document, messages);
+        }
+
+        static byte[] ReadAll (Stream input)
+        {
+            if (null == input)
+                throw new ArgumentNullException ("input");
+            if (input.CanSeek)
+                input.Position = 0;
+            using (var copy = new MemoryStream())
+            {
+                input.CopyTo (copy);
+                return copy.ToArray();
+            }
+        }
+
+        static string ReadUtf8Text (Stream input)
+        {
+            byte[] bytes = ReadAll (input);
+            int offset = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0;
+            return Utf8NoBom.GetString (bytes, offset, bytes.Length - offset);
+        }
+
+        static string NormalizeLineEndings (string value)
+        {
+            return (value ?? string.Empty).Replace ("\r\n", "\n").Replace ('\r', '\n');
+        }
+
+        static SilkyMesDocument ParseDocument (byte[] data)
+        {
+            if (null == data || data.Length < 8)
+                throw new InvalidDataException ("MES file is too short.");
+
+            uint count = ReadUInt32LE (data, 0);
+            if (count == 0 || count > 0x10000)
+                throw new InvalidDataException ("Invalid MES message table size.");
+            long ai6CodeOffsetLong = 4L + (long)count * 4;
+            if (ai6CodeOffsetLong + 5 > data.Length)
+                throw new InvalidDataException ("MES message table is outside the file.");
+            int ai6CodeOffset = (int)ai6CodeOffsetLong;
+            uint firstAddress = ReadUInt32LE (data, 4);
+            long firstLineOffset = ai6CodeOffsetLong + firstAddress;
+            bool ai6 = firstLineOffset >= 0 && firstLineOffset + 5 <= data.Length &&
+                       data[(int)firstLineOffset] == 0x19 && ReadUInt32LE (data, (int)firstLineOffset + 1) == 0;
+
+            var document = new SilkyMesDocument
+            {
+                Original = data,
+                Dialect = ai6 ? SilkyMesDialect.Ai6Win : SilkyMesDialect.Plus,
+            };
+            uint pointerCount;
+            if (ai6)
+            {
+                document.CodeOffset = ai6CodeOffset;
+                pointerCount = count;
+                for (uint i = 0; i < pointerCount; ++i)
+                    document.LittleEndianAddressOffsets.Add (checked (4 + (int)i * 4));
+            }
+            else
+            {
+                uint specialCount = ReadUInt32LE (data, 4);
+                if (specialCount > 0x10000 || count + specialCount > 0x20000)
+                    throw new InvalidDataException ("Invalid Silky PLUS MES message table size.");
+                long codeOffset = 8L + ((long)count + specialCount) * 4;
+                if (codeOffset >= data.Length)
+                    throw new InvalidDataException ("Silky PLUS MES code section is outside the file.");
+                document.CodeOffset = (int)codeOffset;
+                pointerCount = count + specialCount;
+                for (uint i = 0; i < pointerCount; ++i)
+                    document.LittleEndianAddressOffsets.Add (checked (8 + (int)i * 4));
+            }
+
+            Disassemble (document);
+            AssignMessages (document);
+            document.TextEncoding = DetectTextEncoding (document);
+            foreach (var message in document.Messages)
+            {
+                message.Text = DecodeMessage (document, document.Spans.First (s => s.Type == SilkyMesSpanType.Message && s.MessageIndex == message.Id));
+                if (message.HasName)
+                {
+                    var nameSpan = document.Spans.First (s => s.Type == SilkyMesSpanType.Name && s.MessageIndex == message.Id);
+                    message.Name = DecodeName (document, nameSpan);
+                }
+            }
+            return document;
+        }
+
+        sealed class MesOperand
+        {
+            public byte ByteValue;
+            public int IntValue;
+            public int StringOffset;
+            public int StringLength;
+            public byte[] StringBytes;
+        }
+
+        sealed class MesInstruction
+        {
+            public int Offset;
+            public byte Opcode;
+            public MesOperand Operand;
+        }
+
+        static void Disassemble (SilkyMesDocument document)
+        {
+            byte[] data = document.Original;
+            int position = document.CodeOffset;
+            int messageStart = -1;
+            bool inRuby = false;
+            var stack = new List<MesOperand>();
+            int instructionCount = 0;
+
+            while (position < data.Length)
+            {
+                if (++instructionCount > 1000000)
+                    throw new InvalidDataException ("MES instruction count exceeds the safety limit.");
+                int instructionOffset = position;
+                var instruction = ReadInstruction (document, ref position, true);
+                byte opcode = instruction.Opcode;
+                byte message1 = 0x0A;
+                byte message2 = 0x0B;
+                byte escapeOpcode = document.Dialect == SilkyMesDialect.Ai6Win ? (byte)0x1B : (byte)0x1C;
+                const byte yieldOpcode = 0x00;
+                const byte pushIntOpcode = 0x32;
+                const byte pushStringOpcode = 0x33;
+                const byte syscallOpcode = 0x18;
+                const byte addOpcode = 0x34;
+                const byte lineOpcode = 0xFF;
+
+                if (opcode == message1 || opcode == message2)
+                {
+                    if (messageStart < 0)
+                        messageStart = instructionOffset;
+                }
+                else if (opcode == escapeOpcode)
+                {
+                    if (instruction.Operand != null &&
+                        (instruction.Operand.ByteValue == 0 || instruction.Operand.ByteValue == 1) &&
+                        messageStart < 0)
+                        messageStart = instructionOffset;
+                    if (instruction.Operand != null && instruction.Operand.ByteValue == 1)
+                        inRuby = true;
+                }
+                else if (opcode == yieldOpcode && inRuby)
+                {
+                    inRuby = false;
+                }
+                else if (opcode == pushIntOpcode && instructionOffset + 5 < data.Length && data[instructionOffset + 5] == lineOpcode)
+                {
+                    // The integer immediately followed by a line-number opcode is metadata.
+                }
+                else if (opcode == lineOpcode || opcode == 0xFC || opcode == 0xFD)
+                {
+                    // Line numbers and NOPs do not close a message block.
+                }
+                else
+                {
+                    if (messageStart >= 0)
+                    {
+                        document.Spans.Add (new SilkyMesSpan
+                        {
+                            Offset = messageStart,
+                            Length = instructionOffset - messageStart,
+                            Type = SilkyMesSpanType.Message,
+                        });
+                    }
+                    messageStart = -1;
+                    inRuby = false;
+                }
+
+                if (opcode == pushIntOpcode || opcode == pushStringOpcode)
+                {
+                    if (instruction.Operand != null)
+                        stack.Add (instruction.Operand);
+                }
+                else if (opcode == addOpcode && stack.Count >= 2)
+                {
+                    MesOperand first = stack[stack.Count - 1];
+                    stack.RemoveAt (stack.Count - 1);
+                    MesOperand second = stack[stack.Count - 1];
+                    stack.RemoveAt (stack.Count - 1);
+                    if (first.StringBytes == null && second.StringBytes == null)
+                        stack.Add (new MesOperand { IntValue = unchecked (first.IntValue + second.IntValue) });
+                }
+                else if (opcode == syscallOpcode && stack.Count >= 3)
+                {
+                    MesOperand functionId = stack[stack.Count - 1]; stack.RemoveAt (stack.Count - 1);
+                    MesOperand executionId = stack[stack.Count - 1]; stack.RemoveAt (stack.Count - 1);
+                    MesOperand name = stack[stack.Count - 1]; stack.RemoveAt (stack.Count - 1);
+                    int expectedFunction = document.Dialect == SilkyMesDialect.Ai6Win ? 31 : 29;
+                    bool matchingExecution = document.Dialect == SilkyMesDialect.Ai6Win
+                        ? executionId.IntValue == 15
+                        : executionId.IntValue == 11 || executionId.IntValue == 15;
+                    if (name.StringBytes != null && functionId.IntValue == expectedFunction && matchingExecution && name.StringOffset > 0)
+                    {
+                        document.Spans.Add (new SilkyMesSpan
+                        {
+                            Offset = name.StringOffset - 1,
+                            Length = name.StringLength + 1,
+                            Type = SilkyMesSpanType.Name,
+                        });
+                    }
+                    stack.Clear();
+                }
+                else
+                {
+                    stack.Clear();
+                }
+            }
+
+            document.Spans.Sort ((a, b) => a.Offset.CompareTo (b.Offset));
+            int previousEnd = -1;
+            foreach (var span in document.Spans)
+            {
+                if (span.Offset < 0 || span.Length <= 0 || span.Offset > data.Length - span.Length)
+                    throw new InvalidDataException ("MES text span is outside the script.");
+                if (span.Offset < previousEnd)
+                    throw new InvalidDataException ("MES text spans overlap; safe editing is not possible.");
+                previousEnd = span.Offset + span.Length;
+            }
+        }
+
+        static MesInstruction ReadInstruction (SilkyMesDocument document, ref int position, bool collectAddresses)
+        {
+            byte[] data = document.Original;
+            if (position < 0 || position >= data.Length)
+                throw new EndOfStreamException();
+            int start = position;
+            byte opcode = data[position++];
+            char operandKind = GetOperandKind (document.Dialect, opcode);
+            MesOperand operand = null;
+            if (operandKind == 'S' || operandKind == 'T')
+            {
+                int stringStart = position;
+                while (position < data.Length && data[position] != 0)
+                    ++position;
+                if (position >= data.Length)
+                    throw new InvalidDataException ("MES string operand is not terminated.");
+                int length = position - stringStart + 1;
+                operand = new MesOperand
+                {
+                    StringOffset = stringStart,
+                    StringLength = length,
+                    StringBytes = new byte[length - 1],
+                };
+                Buffer.BlockCopy (data, stringStart, operand.StringBytes, 0, length - 1);
+                ++position;
+            }
+            else if (operandKind == 'B')
+            {
+                if (position >= data.Length)
+                    throw new EndOfStreamException();
+                operand = new MesOperand { ByteValue = data[position++] };
+            }
+            else if (operandKind == 'I' || operandKind == 'A')
+            {
+                if (position > data.Length - 4)
+                    throw new EndOfStreamException();
+                if (operandKind == 'A' && collectAddresses)
+                    document.BigEndianAddressOffsets.Add (position);
+                operand = new MesOperand { IntValue = unchecked ((int)ReadUInt32BE (data, position)) };
+                position += 4;
+            }
+            return new MesInstruction { Offset = start, Opcode = opcode, Operand = operand };
+        }
+
+        static char GetOperandKind (SilkyMesDialect dialect, byte opcode)
+        {
+            if (opcode == 0x0A || opcode == 0x33)
+                return 'S';
+            if (opcode == 0x0B)
+                return dialect == SilkyMesDialect.Ai6Win ? 'S' : 'T';
+            if (opcode == 0x19 || (dialect == SilkyMesDialect.Plus && opcode == 0x1A))
+                return 'I';
+            if (opcode == 0x14 || opcode == 0x15 || opcode == 0x16)
+                return 'A';
+            if (dialect == SilkyMesDialect.Ai6Win)
+            {
+                if (opcode == 0x1A) return 'A';
+                if (opcode == 0x1B) return 'B';
+            }
+            else
+            {
+                if (opcode == 0x1B) return 'A';
+                if (opcode == 0x1C) return 'B';
+            }
+            if (opcode == 0x32)
+                return 'I';
+            return '\0';
+        }
+
+        static void AssignMessages (SilkyMesDocument document)
+        {
+            SilkyMesSpan pendingName = null;
+            foreach (var span in document.Spans)
+            {
+                if (span.Type == SilkyMesSpanType.Name)
+                {
+                    pendingName = span;
+                }
+                else
+                {
+                    int id = document.Messages.Count;
+                    span.MessageIndex = id;
+                    bool hasName = null != pendingName;
+                    if (hasName)
+                        pendingName.MessageIndex = id;
+                    document.Messages.Add (new SilkyMesMessage
+                    {
+                        Id = id,
+                        HasName = hasName,
+                        Name = null,
+                        Text = string.Empty,
+                    });
+                    pendingName = null;
+                }
+            }
+        }
+
+        static Encoding DetectTextEncoding (SilkyMesDocument document)
+        {
+            var utf8 = new UTF8Encoding (false, true);
+            bool foundNonAscii = false;
+            foreach (var span in document.Spans)
+            {
+                IEnumerable<byte[]> parts;
+                if (span.Type == SilkyMesSpanType.Message)
+                    parts = GetMessageByteParts (document, span);
+                else
+                    parts = GetNameByteParts (document, span);
+                foreach (byte[] part in parts)
+                {
+                    for (int i = 0; i < part.Length; ++i)
+                        foundNonAscii |= part[i] >= 0x80;
+                    try
+                    {
+                        utf8.GetString (part);
+                    }
+                    catch (DecoderFallbackException)
+                    {
+                        return Cp932;
+                    }
+                }
+            }
+            return foundNonAscii ? (Encoding)utf8 : Cp932;
+        }
+
+        static IEnumerable<byte[]> GetMessageByteParts (SilkyMesDocument document, SilkyMesSpan span)
+        {
+            int position = span.Offset;
+            int end = span.Offset + span.Length;
+            while (position < end)
+            {
+                var instruction = ReadInstruction (document, ref position, false);
+                byte opcode = instruction.Opcode;
+                if (instruction.Operand == null || instruction.Operand.StringBytes == null)
+                    continue;
+                if (opcode == 0x33 || opcode == 0x0B ||
+                    (opcode == 0x0A && (document.Dialect == SilkyMesDialect.Ai6Win)))
+                    yield return instruction.Operand.StringBytes;
+                else if (opcode == 0x0A && document.Dialect == SilkyMesDialect.Plus)
+                    yield return DecodeObfuscated (instruction.Operand.StringBytes);
+            }
+        }
+
+        static IEnumerable<byte[]> GetNameByteParts (SilkyMesDocument document, SilkyMesSpan span)
+        {
+            int position = span.Offset;
+            var instruction = ReadInstruction (document, ref position, false);
+            if (instruction.Opcode != 0x33 || null == instruction.Operand || null == instruction.Operand.StringBytes)
+                throw new InvalidDataException ("MES character-name instruction is invalid.");
+            yield return instruction.Operand.StringBytes;
+        }
+
+        static string DecodeName (SilkyMesDocument document, SilkyMesSpan span)
+        {
+            int position = span.Offset;
+            var instruction = ReadInstruction (document, ref position, false);
+            if (instruction.Opcode != 0x33 || null == instruction.Operand || null == instruction.Operand.StringBytes)
+                throw new InvalidDataException ("MES character-name instruction is invalid.");
+            return document.TextEncoding.GetString (instruction.Operand.StringBytes);
+        }
+
+        static string DecodeMessage (SilkyMesDocument document, SilkyMesSpan span)
+        {
+            int position = span.Offset;
+            int end = span.Offset + span.Length;
+            bool inRuby = false;
+            var result = new StringBuilder();
+            while (position < end)
+            {
+                var instruction = ReadInstruction (document, ref position, false);
+                byte opcode = instruction.Opcode;
+                if (instruction.Operand != null && instruction.Operand.StringBytes != null)
+                {
+                    if (opcode == 0x33 || opcode == 0x0B ||
+                        (opcode == 0x0A && document.Dialect == SilkyMesDialect.Ai6Win))
+                        result.Append (document.TextEncoding.GetString (instruction.Operand.StringBytes));
+                    else if (opcode == 0x0A && document.Dialect == SilkyMesDialect.Plus)
+                        result.Append (document.TextEncoding.GetString (DecodeObfuscated (instruction.Operand.StringBytes)));
+                }
+                else if (opcode == (document.Dialect == SilkyMesDialect.Ai6Win ? 0x1B : 0x1C))
+                {
+                    if (instruction.Operand == null)
+                        throw new InvalidDataException ("MES escape instruction has no operand.");
+                    if (instruction.Operand.ByteValue == 0)
+                    {
+                        if (inRuby)
+                            throw new InvalidDataException ("MES newline inside a ruby annotation is not supported.");
+                        result.Append ('\n');
+                    }
+                    else if (instruction.Operand.ByteValue == 1)
+                    {
+                        if (inRuby)
+                            throw new InvalidDataException ("Nested MES ruby annotations are not supported.");
+                        result.Append (RubyStartToken);
+                        inRuby = true;
+                    }
+                    else
+                        throw new InvalidDataException ("Unknown Silky MES escape sequence: " + instruction.Operand.ByteValue);
+                }
+                else if (opcode == 0x00 && inRuby)
+                {
+                    result.Append (RubyEndToken);
+                    inRuby = false;
+                }
+            }
+            return result.ToString();
+        }
+
+        static byte[] DecodeObfuscated (byte[] encoded)
+        {
+            var result = new List<byte> (encoded.Length * 2);
+            int position = 0;
+            while (position < encoded.Length)
+            {
+                byte value = encoded[position++];
+                if ((value >= 0x81 && value <= 0xA0) || (value >= 0xE0 && value <= 0xF0))
+                {
+                    if (position >= encoded.Length)
+                        throw new InvalidDataException ("Incomplete obfuscated MES character.");
+                    result.Add (value);
+                    result.Add (encoded[position++]);
+                }
+                else
+                {
+                    int decoded = value - 0x7D62;
+                    result.Add (unchecked ((byte)(decoded >> 8)));
+                    result.Add (unchecked ((byte)decoded));
+                }
+            }
+            return result.ToArray();
+        }
+
+        static string SerializeText (SilkyMesDocument document)
+        {
+            var output = new StringBuilder();
+            output.Append (TextHeader).Append ('\n');
+            output.Append ("; Dialect=").Append (document.Dialect.ToString()).Append ('\n');
+            output.Append ("; Encoding=").Append (document.TextEncoding.WebName).Append ('\n');
+            foreach (var message in document.Messages)
+            {
+                output.Append ('[').Append (message.Id.ToString ("D6")).Append ("]\n");
+                output.Append ("N=");
+                if (!message.HasName)
+                    output.Append ('-');
+                else
+                    output.Append ('+').Append (EscapeField (message.Name ?? string.Empty));
+                output.Append ('\n');
+                output.Append ("T=").Append (EscapeMessage (message.Text ?? string.Empty)).Append ('\n');
+            }
+            return output.ToString();
+        }
+
+        static string EscapeField (string value)
+        {
+            return (value ?? string.Empty).Replace ("\\", "\\\\").Replace ("\r", "\\r").Replace ("\n", "\\n")
+                .Replace ("\t", "\\t").Replace ("[", "\\[").Replace ("]", "\\]");
+        }
+
+        static string EscapeMessage (string value)
+        {
+            var result = new StringBuilder();
+            foreach (char c in value ?? string.Empty)
+            {
+                if (c == RubyStartToken)
+                    result.Append ('[');
+                else if (c == RubyEndToken)
+                    result.Append (']');
+                else if (c == '\\')
+                    result.Append ("\\\\");
+                else if (c == '\r')
+                    result.Append ("\\r");
+                else if (c == '\n')
+                    result.Append ("\\n");
+                else if (c == '\t')
+                    result.Append ("\\t");
+                else if (c == '[')
+                    result.Append ("\\[");
+                else if (c == ']')
+                    result.Append ("\\]");
+                else
+                    result.Append (c);
+            }
+            return result.ToString();
+        }
+
+        static List<SilkyMesMessage> ParseText (string text, IList<SilkyMesMessage> originalMessages)
+        {
+            string normalized = NormalizeLineEndings (text);
+            var result = new List<SilkyMesMessage>();
+            int expectedId = 0;
+            using (var reader = new StringReader (normalized))
+            {
+                string line;
+                bool headerFound = false;
+                SilkyMesMessage current = null;
+                bool nameRead = false;
+                bool textRead = false;
+                while (null != (line = reader.ReadLine()))
+                {
+                    if (line.Length == 0 || line.StartsWith (";", StringComparison.Ordinal))
+                        continue;
+                    if (line.Length >= 3 && line[0] == '[' && line[line.Length - 1] == ']')
+                    {
+                        if (null != current && (!nameRead || !textRead))
+                            throw new InvalidDataException ("A MES text record is missing its N= or T= field.");
+                        int id;
+                        if (!int.TryParse (line.Substring (1, line.Length - 2), out id) || id != expectedId)
+                            throw new InvalidDataException ("MES text records must remain in their original numeric order.");
+                        current = new SilkyMesMessage { Id = id };
+                        result.Add (current);
+                        ++expectedId;
+                        nameRead = textRead = false;
+                        headerFound = true;
+                    }
+                    else if (null != current && line.StartsWith ("N=", StringComparison.Ordinal))
+                    {
+                        if (nameRead)
+                            throw new InvalidDataException ("Duplicate N= field in MES text record.");
+                        string value = line.Substring (2);
+                        if (value == "-")
+                        {
+                            current.HasName = false;
+                            current.Name = null;
+                        }
+                        else if (value.StartsWith ("+", StringComparison.Ordinal))
+                        {
+                            current.HasName = true;
+                            current.Name = UnescapeField (value.Substring (1));
+                        }
+                        else
+                        {
+                            throw new InvalidDataException ("Invalid N= field in MES text record.");
+                        }
+                        nameRead = true;
+                    }
+                    else if (null != current && line.StartsWith ("T=", StringComparison.Ordinal))
+                    {
+                        if (textRead)
+                            throw new InvalidDataException ("Duplicate T= field in MES text record.");
+                        current.Text = UnescapeMessage (line.Substring (2));
+                        textRead = true;
+                    }
+                    else if (!headerFound && line == TextHeader)
+                    {
+                        headerFound = true;
+                    }
+                    else
+                    {
+                        throw new InvalidDataException ("Unrecognized MES translation line: " + line);
+                    }
+                }
+                if (null != current && (!nameRead || !textRead))
+                    throw new InvalidDataException ("The final MES text record is missing its N= or T= field.");
+            }
+
+            if (result.Count != originalMessages.Count)
+                throw new InvalidDataException ("MES message count changed. Expected " + originalMessages.Count + ", got " + result.Count + ".");
+            for (int i = 0; i < result.Count; ++i)
+            {
+                if (result[i].HasName != originalMessages[i].HasName)
+                    throw new InvalidDataException ("MES record " + i + " changed whether a character-name field exists.");
+            }
+            return result;
+        }
+
+        static string UnescapeField (string value)
+        {
+            return Unescape (value, false);
+        }
+
+        static string UnescapeMessage (string value)
+        {
+            return Unescape (value, true);
+        }
+
+        static string Unescape (string value, bool allowRuby)
+        {
+            var result = new StringBuilder();
+            for (int i = 0; i < value.Length; ++i)
+            {
+                char c = value[i];
+                if (allowRuby && c == '[')
+                {
+                    result.Append (RubyStartToken);
+                    continue;
+                }
+                if (allowRuby && c == ']')
+                {
+                    result.Append (RubyEndToken);
+                    continue;
+                }
+                if (c != '\\' || i + 1 >= value.Length)
+                {
+                    result.Append (c);
+                    continue;
+                }
+                char next = value[i + 1];
+                switch (next)
+                {
+                case '\\': result.Append ('\\'); ++i; break;
+                case 'n': result.Append ('\n'); ++i; break;
+                case 'r': result.Append ('\r'); ++i; break;
+                case 't': result.Append ('\t'); ++i; break;
+                case '[': result.Append ('['); ++i; break;
+                case ']': result.Append (']'); ++i; break;
+                default: result.Append ('\\'); break;
+                }
+            }
+            return result.ToString();
+        }
+
+        static byte[] CompileDocument (SilkyMesDocument document, IList<SilkyMesMessage> messages)
+        {
+            if (messages.Count != document.Messages.Count)
+                throw new InvalidDataException ("MES message count does not match the original script.");
+            var replacements = new List<MesReplacement>();
+            foreach (var span in document.Spans)
+            {
+                if (span.MessageIndex < 0 || span.MessageIndex >= messages.Count)
+                    continue;
+                SilkyMesMessage message = messages[span.MessageIndex];
+                byte[] replacement = span.Type == SilkyMesSpanType.Name
+                    ? BuildName (message.Name ?? string.Empty, document.TextEncoding)
+                    : BuildMessage (message.Text ?? string.Empty, document.Dialect, document.TextEncoding);
+                replacements.Add (new MesReplacement { Offset = span.Offset, Length = span.Length, Data = replacement });
+            }
+
+            replacements.Sort ((a, b) => a.Offset.CompareTo (b.Offset));
+            int previousEnd = -1;
+            foreach (var replacement in replacements)
+            {
+                if (replacement.Offset < previousEnd || replacement.Offset < 0 ||
+                    replacement.Length < 0 || replacement.Offset > document.Original.Length - replacement.Length)
+                    throw new InvalidDataException ("MES replacement spans overlap or exceed the original file.");
+                previousEnd = replacement.Offset + replacement.Length;
+            }
+
+            using (var output = new MemoryStream (document.Original.Length))
+            {
+                int sourcePosition = 0;
+                foreach (var replacement in replacements)
+                {
+                    int copyLength = replacement.Offset - sourcePosition;
+                    if (copyLength > 0)
+                        output.Write (document.Original, sourcePosition, copyLength);
+                    output.Write (replacement.Data, 0, replacement.Data.Length);
+                    sourcePosition = replacement.Offset + replacement.Length;
+                }
+                if (sourcePosition < document.Original.Length)
+                    output.Write (document.Original, sourcePosition, document.Original.Length - sourcePosition);
+
+                byte[] rebuilt = output.ToArray();
+                foreach (int addressOffset in document.LittleEndianAddressOffsets)
+                {
+                    uint oldRelative = ReadUInt32LE (document.Original, addressOffset);
+                    long oldTarget = (long)document.CodeOffset + oldRelative;
+                    long newTarget = MapOffset (oldTarget, replacements);
+                    long newRelative = newTarget - document.CodeOffset;
+                    if (newRelative < 0 || newRelative > uint.MaxValue)
+                        throw new InvalidDataException ("MES little-endian code pointer overflowed during reassembly.");
+                    int newFieldOffset = checked ((int)MapOffset (addressOffset, replacements));
+                    WriteUInt32LE (rebuilt, newFieldOffset, (uint)newRelative);
+                }
+                foreach (int addressOffset in document.BigEndianAddressOffsets)
+                {
+                    uint oldRelative = ReadUInt32BE (document.Original, addressOffset);
+                    long oldTarget = (long)document.CodeOffset + oldRelative;
+                    long newTarget = MapOffset (oldTarget, replacements);
+                    long newRelative = newTarget - document.CodeOffset;
+                    if (newRelative < 0 || newRelative > uint.MaxValue)
+                        throw new InvalidDataException ("MES big-endian code pointer overflowed during reassembly.");
+                    int newFieldOffset = checked ((int)MapOffset (addressOffset, replacements));
+                    WriteUInt32BE (rebuilt, newFieldOffset, (uint)newRelative);
+                }
+
+                // Re-parse the generated binary before it is accepted for ARC packing.
+                SilkyMesDocument verified = ParseDocument (rebuilt);
+                if (verified.Messages.Count != messages.Count)
+                    throw new InvalidDataException ("Rebuilt MES failed message-count verification.");
+                for (int i = 0; i < messages.Count; ++i)
+                {
+                    if (!string.Equals (verified.Messages[i].Text, messages[i].Text, StringComparison.Ordinal) ||
+                        verified.Messages[i].HasName != messages[i].HasName ||
+                        (messages[i].HasName && !string.Equals (verified.Messages[i].Name, messages[i].Name, StringComparison.Ordinal)))
+                        throw new InvalidDataException ("Rebuilt MES text verification failed at message " + i + ".");
+                }
+                return rebuilt;
+            }
+        }
+
+        sealed class MesReplacement
+        {
+            public int Offset;
+            public int Length;
+            public byte[] Data;
+        }
+
+        static long MapOffset (long originalOffset, IList<MesReplacement> replacements)
+        {
+            long delta = 0;
+            foreach (var replacement in replacements)
+            {
+                long end = (long)replacement.Offset + replacement.Length;
+                if (originalOffset >= end)
+                    delta += replacement.Data.Length - replacement.Length;
+                else if (originalOffset >= replacement.Offset)
+                    return replacement.Offset + delta;
+                else
+                    break;
+            }
+            return originalOffset + delta;
+        }
+
+        static byte[] BuildName (string name, Encoding encoding)
+        {
+            byte[] encoded = encoding.GetBytes (name ?? string.Empty);
+            var result = new byte[1 + encoded.Length + 1];
+            result[0] = 0x33;
+            Buffer.BlockCopy (encoded, 0, result, 1, encoded.Length);
+            result[result.Length - 1] = 0;
+            return result;
+        }
+
+        static byte[] BuildMessage (string text, SilkyMesDialect dialect, Encoding encoding)
+        {
+            var output = new MemoryStream();
+            byte escapeOpcode = dialect == SilkyMesDialect.Ai6Win ? (byte)0x1B : (byte)0x1C;
+            const byte messageOpcode = 0x0B;
+            const byte yieldOpcode = 0x00;
+            bool normalText = false;
+            bool inRuby = false;
+            var segment = new StringBuilder();
+
+            Action flushText = () =>
+            {
+                if (segment.Length == 0)
+                    return;
+                if (!normalText && !inRuby)
+                {
+                    output.WriteByte (messageOpcode);
+                    normalText = true;
+                }
+                byte[] bytes = encoding.GetBytes (segment.ToString());
+                output.Write (bytes, 0, bytes.Length);
+                segment.Length = 0;
+            };
+            Action closeText = () =>
+            {
+                if (normalText)
+                {
+                    output.WriteByte (0);
+                    normalText = false;
+                }
+            };
+
+            foreach (char c in text ?? string.Empty)
+            {
+                if (c == RubyStartToken)
+                {
+                    if (inRuby)
+                        throw new InvalidDataException ("Nested ruby markers are not supported in Silky MES.");
+                    flushText();
+                    closeText();
+                    output.WriteByte (escapeOpcode);
+                    output.WriteByte (1);
+                    output.WriteByte (messageOpcode);
+                    inRuby = true;
+                }
+                else if (c == RubyEndToken)
+                {
+                    if (!inRuby)
+                        throw new InvalidDataException ("Unmatched ruby-end marker in Silky MES text.");
+                    flushText();
+                    output.WriteByte (0);
+                    output.WriteByte (yieldOpcode);
+                    inRuby = false;
+                }
+                else if (c == '\n' || c == '\r')
+                {
+                    if (inRuby)
+                        throw new InvalidDataException ("Newlines inside ruby annotations are not supported.");
+                    flushText();
+                    closeText();
+                    output.WriteByte (escapeOpcode);
+                    output.WriteByte (0);
+                }
+                else
+                {
+                    segment.Append (c);
+                }
+            }
+            if (inRuby)
+            {
+                flushText();
+                output.WriteByte (0);
+                output.WriteByte (yieldOpcode);
+            }
+            else
+            {
+                flushText();
+                closeText();
+            }
+            if (output.Length == 0)
+            {
+                output.WriteByte (messageOpcode);
+                output.WriteByte (0);
+            }
+            return output.ToArray();
+        }
+
+        static uint ReadUInt32LE (byte[] data, int offset)
+        {
+            if (offset < 0 || offset > data.Length - 4)
+                throw new EndOfStreamException();
+            return (uint)data[offset] | ((uint)data[offset + 1] << 8) |
+                   ((uint)data[offset + 2] << 16) | ((uint)data[offset + 3] << 24);
+        }
+
+        static uint ReadUInt32BE (byte[] data, int offset)
+        {
+            if (offset < 0 || offset > data.Length - 4)
+                throw new EndOfStreamException();
+            return ((uint)data[offset] << 24) | ((uint)data[offset + 1] << 16) |
+                   ((uint)data[offset + 2] << 8) | data[offset + 3];
+        }
+
+        static void WriteUInt32LE (byte[] data, int offset, uint value)
+        {
+            if (offset < 0 || offset > data.Length - 4)
+                throw new EndOfStreamException();
+            data[offset] = (byte)value;
+            data[offset + 1] = (byte)(value >> 8);
+            data[offset + 2] = (byte)(value >> 16);
+            data[offset + 3] = (byte)(value >> 24);
+        }
+
+        static void WriteUInt32BE (byte[] data, int offset, uint value)
+        {
+            if (offset < 0 || offset > data.Length - 4)
+                throw new EndOfStreamException();
+            data[offset] = (byte)(value >> 24);
+            data[offset + 1] = (byte)(value >> 16);
+            data[offset + 2] = (byte)(value >> 8);
+            data[offset + 3] = (byte)value;
         }
     }
 }

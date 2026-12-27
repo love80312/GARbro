@@ -18,9 +18,9 @@
 // IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 // FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
 // AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
-// IN THE SOFTWARE.
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
 //
 
 using System;
@@ -325,6 +325,42 @@ namespace GARbro.GUI
             using (var input = arc.OpenEntry (entry))
             using (var output = CreateNewFile (entry.Name, true))
                 input.CopyTo (output);
+
+            if ("script" == entry.Type && ".mes" == Path.GetExtension (entry.Name).ToLowerInvariant())
+                ExportSilkyMesText (arc, entry);
+        }
+
+        void ExportSilkyMesText (ArcFile arc, Entry entry)
+        {
+            using (var binary = arc.OpenBinaryEntry (entry))
+            {
+                var script = ScriptFormat.FindFormat (binary);
+                if (null == script || "SILKY/MES" != script.Tag)
+                    return;
+
+                binary.Position = 0;
+                using (var text = script.ConvertFrom (binary))
+                {
+                    try
+                    {
+                        using (var output = CreateNewFile (entry.Name + ".txt", true))
+                        {
+                            // A UTF-8 BOM keeps the exported translation readable
+                            // in Windows text editors that do not auto-detect UTF-8.
+                            output.WriteByte (0xEF);
+                            output.WriteByte (0xBB);
+                            output.WriteByte (0xBF);
+                            text.CopyTo (output);
+                        }
+                    }
+                    catch (SkipExistingFileException)
+                    {
+                        // The original binary MES is already exported; an existing
+                        // text sidecar must not turn that successful extraction into
+                        // a failed member.
+                    }
+                }
+            }
         }
 
         void ExtractImage (ArcFile arc, Entry entry, ImageFormat target_format)

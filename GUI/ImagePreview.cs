@@ -18,9 +18,9 @@
 // IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 // FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
 // AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
-// IN THE SOFTWARE.
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
 //
 
 using System;
@@ -203,21 +203,38 @@ namespace GARbro.GUI
         void LoadPreviewText (PreviewFile preview)
         {
             Stream file = null;
+            IBinaryStream binary = null;
             try
             {
-                file = VFS.OpenBinaryStream (preview.Entry).AsStream;
-                if (!TextView.IsTextFile (file))
+                binary = VFS.OpenBinaryStream (preview.Entry);
+                var script = ".mes" == Path.GetExtension (preview.Entry.Name).ToLowerInvariant()
+                    ? ScriptFormat.FindFormat (binary) : null;
+                if (null != script && "SILKY/MES" == script.Tag)
                 {
-                    ResetPreviewPane();
-                    return;
+                    file = script.ConvertFrom (binary);
+                    EncodingChoice.SelectedItem = Encoding.UTF8;
                 }
-                var enc = EncodingChoice.SelectedItem as Encoding;
-                if (null == enc)
+                else
                 {
-                    enc = TextView.GuessEncoding (file);
-                    EncodingChoice.SelectedItem = enc;
+                    binary.Position = 0;
+                    file = binary.AsStream;
+                    binary = null; // The stream now owns the binary input.
+                    if (!TextView.IsTextFile (file))
+                    {
+                        ResetPreviewPane();
+                        return;
+                    }
+                    var enc = EncodingChoice.SelectedItem as Encoding;
+                    if (null == enc)
+                    {
+                        enc = TextView.GuessEncoding (file);
+                        EncodingChoice.SelectedItem = enc;
+                    }
                 }
-                TextView.DisplayStream (file, enc);
+                var selectedEncoding = EncodingChoice.SelectedItem as Encoding;
+                if (null == selectedEncoding)
+                    selectedEncoding = Encoding.UTF8;
+                TextView.DisplayStream (file, selectedEncoding);
                 ActiveViewer = TextView;
                 CurrentTextInput = file;
                 file = null;
@@ -231,6 +248,8 @@ namespace GARbro.GUI
             {
                 if (file != null)
                     file.Dispose();
+                if (binary != null)
+                    binary.Dispose();
             }
         }
 
