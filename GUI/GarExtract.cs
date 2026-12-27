@@ -326,10 +326,12 @@ namespace GARbro.GUI
                 input.CopyTo (output);
 
             string extension = Path.GetExtension (entry.Name).ToLowerInvariant();
-            if ("script" == entry.Type && ".mes" == extension)
+            if ("ARC/AI6WIN-SILKY" == arc.Tag && "script" == entry.Type && ".mes" == extension)
                 ExportSilkyMesText (arc, entry);
-            else if (".hlg" == extension)
+            else if ("ARC/AI6WIN-SILKY" == arc.Tag && ".hlg" == extension)
                 ExportSilkyHlgText (arc, entry);
+            else if ("ARC/AI6WIN-SILKY" == arc.Tag && ".map" == extension)
+                ExportSilkyMapText (arc, entry);
         }
 
         void ExportSilkyMesText (ArcFile arc, Entry entry)
@@ -388,6 +390,35 @@ namespace GARbro.GUI
                     {
                         // Keep successful raw HLG extraction independent from an
                         // already-existing translation sidecar.
+                    }
+                }
+            }
+        }
+
+        void ExportSilkyMapText (ArcFile arc, Entry entry)
+        {
+            using (var binary = arc.OpenBinaryEntry (entry))
+            {
+                var script = ScriptFormat.FindFormat (binary);
+                if (null == script || "SILKY/MAP" != script.Tag)
+                    return;
+
+                binary.Position = 0;
+                using (var text = script.ConvertFrom (binary))
+                {
+                    try
+                    {
+                        using (var output = CreateNewFile (entry.Name + ".txt", true))
+                        {
+                            // ConvertFrom already returns UTF-8 text with a BOM.
+                            // Copy it directly; writing a second BOM would make
+                            // the strict sidecar parser reject its header.
+                            text.CopyTo (output);
+                        }
+                    }
+                    catch (SkipExistingFileException)
+                    {
+                        // The original binary MAP has already been extracted.
                     }
                 }
             }

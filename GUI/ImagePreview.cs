@@ -965,13 +965,13 @@ namespace GARbro.GUI
             output.AppendLine ("GARbro Silky MAP 字串表唯讀預覽 v1");
             output.AppendFormat ("項目數：{0}\n", count);
             output.AppendLine ("編碼：UTF-16LE；索引順序與原始 ID 保留。");
-            output.AppendLine ("注意：此預覽不提供 MAP 回填／重建功能。");
+            output.AppendLine ("注意：此預覽為唯讀；翻譯請編輯解包產生的 .MAP.txt。");
             output.AppendLine();
-            foreach (MapEntry entry in entries)
+            for (int i = 0; i < entries.Count; ++i)
             {
-                output.AppendFormat ("[{0}] ID={1} OFFSET=0x{2:X8}\n",
-                    entry.Id.ToString ("D6", CultureInfo.InvariantCulture),
-                    entry.Id.ToString (CultureInfo.InvariantCulture), entry.Offset);
+                MapEntry entry = entries[i];
+                output.AppendFormat ("[{0:D6}] ID={1} OFFSET=0x{2:X8}\n",
+                    i, entry.Id.ToString (CultureInfo.InvariantCulture), entry.Offset);
                 output.Append ("T=").AppendLine (EscapeValue (entry.Value));
             }
             return output.ToString();
@@ -1022,7 +1022,7 @@ namespace GARbro.GUI
             output.AppendLine ("GARbro Silky HLG 多語言字串唯讀預覽 v1");
             output.AppendFormat ("項目數：{0}\n", count);
             output.AppendLine ("字串順序：日文／英文／簡體中文；編碼：UTF-8。");
-            output.AppendLine ("注意：此預覽不提供 HLG 回填／重建功能。");
+            output.AppendLine ("注意：此預覽為唯讀；翻譯請編輯解包產生的 .HLG.txt。");
             output.AppendLine();
             for (int i = 0; i < entries.Length; ++i)
             {

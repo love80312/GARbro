@@ -32,6 +32,7 @@ using System.ComponentModel.Composition;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Security.Cryptography;
 using GameRes;
 using GameRes.Compression;
 using GameRes.Utility;
@@ -206,7 +207,7 @@ namespace GameRes.Formats.Silky
             var input = arc.File.CreateStream (entry.Offset, entry.Size, entry.Name);
             try
             {
-                return new SilkyLimitedStream (new LzssStream (input), packed.UnpackedSize);
+                return new SilkyLimitedStream (new LzssStream (input), packed.UnpackedSize, input);
             }
             catch
             {
@@ -335,14 +336,23 @@ namespace GameRes.Formats.Silky
     internal sealed class SilkyLimitedStream : Stream
     {
         readonly Stream m_input;
+        readonly Stream m_packedInput;
         readonly long m_length;
         long m_remaining;
         bool m_validated;
         bool m_disposed;
 
         public SilkyLimitedStream (Stream input, uint length)
+            : this (input, length, null)
         {
+        }
+
+        public SilkyLimitedStream (Stream input, uint length, Stream packedInput)
+        {
+            if (null == input)
+                throw new ArgumentNullException ("input");
             m_input = input;
+            m_packedInput = packedInput;
             m_length = length;
             m_remaining = length;
         }
@@ -386,9 +396,18 @@ namespace GameRes.Formats.Silky
         {
             if (m_validated)
                 return;
-            m_validated = true;
+            // For the variable-index Silky variant, packedSize is an exact
+            // member boundary. The decoder reads one byte at a time, so any
+            // source bytes left here are unconsumed trailing data (or a
+            // truncated token), not harmless read-ahead.
+            if (null != m_packedInput && m_packedInput.CanSeek &&
+                m_packedInput.Position != m_packedInput.Length)
+                throw new InvalidDataException ("Silky LZSS member contains bytes not consumed by the declared stream.");
             if (-1 != m_input.ReadByte())
                 throw new InvalidDataException ("Silky LZSS stream exceeds its declared unpacked size.");
+            // Mark the stream only after every check succeeds. If validation
+            // throws, a later read must not silently turn that failure into EOF.
+            m_validated = true;
         }
 
         public override void Flush () { }
@@ -440,6 +459,7 @@ namespace GameRes.Formats.Silky
 
             var translations = new Dictionary<string, string> (StringComparer.OrdinalIgnoreCase);
             var hlgTranslations = new Dictionary<string, string> (StringComparer.OrdinalIgnoreCase);
+            var mapTranslations = new Dictionary<string, string> (StringComparer.OrdinalIgnoreCase);
             var sidecars = new HashSet<string> (StringComparer.OrdinalIgnoreCase);
             foreach (var entry in allEntries)
             {
@@ -463,6 +483,19 @@ namespace GameRes.Formats.Silky
                     if (!sourceName.EndsWith (".hlg", StringComparison.OrdinalIgnoreCase))
                         throw new InvalidDataException ("Invalid HLG translation sidecar: " + entry.Name);
                     hlgTranslations[sourceEntry.Name] = entry.Name;
+                    sidecars.Add (entry.Name);
+                }
+                else if (entry.Name.EndsWith (".map.txt", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!variableIndex)
+                        throw new InvalidDataException ("Silky MAP translation sidecars can only be used with ARC/AI6WIN-SILKY variable-index archives.");
+                    string sourceName = entry.Name.Substring (0, entry.Name.Length - 4);
+                    Entry sourceEntry;
+                    if (!byName.TryGetValue (sourceName, out sourceEntry))
+                        throw new InvalidDataException ("MAP translation file has no original template: " + entry.Name);
+                    if (!sourceName.EndsWith (".map", StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException ("Invalid MAP translation sidecar: " + entry.Name);
+                    mapTranslations[sourceEntry.Name] = entry.Name;
                     sidecars.Add (entry.Name);
                 }
             }
@@ -544,6 +577,12 @@ namespace GameRes.Formats.Silky
                     byte[] original = ReadMemberBytes (record.Source.Name, record.Name);
                     string translatedText = SilkyHlgScriptFormat.ReadUtf8TextFile (translationPath);
                     data = SilkyHlgScriptFormat.CompileToBytes (original, translatedText);
+                }
+                else if (mapTranslations.TryGetValue (record.Source.Name, out translationPath))
+                {
+                    byte[] original = ReadMemberBytes (record.Source.Name, record.Name);
+                    string translatedText = SilkyMapScriptFormat.ReadUtf8TextFile (translationPath);
+                    data = SilkyMapScriptFormat.CompileToBytes (original, translatedText);
                 }
 
                 string extension = Path.GetExtension (record.Name).TrimStart ('.').ToLowerInvariant();
@@ -1026,8 +1065,9 @@ namespace GameRes.Formats.Silky
         {
             if (null == text)
                 throw new InvalidDataException ("HLG translation text is empty.");
-            if (text.Length > 0 && text[0] == '\uFEFF')
-                text = text.Substring (1);
+            // ReadUtf8TextFile / ReadUtf8Text remove one UTF-8 preamble. Do not
+            // strip another here: a duplicate BOM must remain visible and fail
+            // the exact HLG header check below.
 
             using (var reader = new StringReader (text))
             {
@@ -1174,6 +1214,427 @@ namespace GameRes.Formats.Silky
         {
             if (null == data || offset < 0 || offset > data.Length - 4)
                 throw new InvalidDataException ("Incomplete HLG output table field.");
+            data[offset] = (byte)value;
+            data[offset + 1] = (byte)(value >> 8);
+            data[offset + 2] = (byte)(value >> 16);
+            data[offset + 3] = (byte)(value >> 24);
+        }
+    }
+
+    /// <summary>
+    /// Lossless-structure-aware text export/import for Silky MAP string tables.
+    /// Only string values are editable; original row order, IDs and table
+    /// offsets are anchored to the adjacent binary template.
+    /// </summary>
+    [Export(typeof(ScriptFormat))]
+    public class SilkyMapScriptFormat : GenericScriptFormat
+    {
+        const string TextHeader = "#GARbro-SILKY-MAP\t1";
+        const string FieldsHeader = "#FIELDS\tINDEX\tID\tOFFSET\tTEXT";
+        const uint MaxRecords = 0x10000;
+        static readonly Encoding Utf8 = new UTF8Encoding (false, true);
+        static readonly Encoding Utf16LE = new UnicodeEncoding (false, false, true);
+
+        sealed class MapRecord
+        {
+            public uint Id;
+            public uint Offset;
+            public string Text;
+        }
+
+        sealed class MapDocument
+        {
+            public uint Count;
+            public string SourceSha256;
+            public List<MapRecord> Records;
+        }
+
+        public override string Type { get { return string.Empty; } }
+        public override string Tag { get { return "SILKY/MAP"; } }
+        public override string Description { get { return "Silky Engine MAP UTF-16LE string table"; } }
+        public override uint Signature { get { return 0; } }
+
+        public SilkyMapScriptFormat ()
+        {
+            Extensions = new[] { "map" };
+        }
+
+        public override bool IsScript (IBinaryStream file)
+        {
+            if (null == file)
+                return false;
+            long oldPosition = file.Position;
+            try
+            {
+                file.Position = 0;
+                ParseDocument (ReadAll (file.AsStream));
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                file.Position = oldPosition;
+            }
+        }
+
+        public override Stream ConvertFrom (IBinaryStream file)
+        {
+            if (null == file)
+                throw new ArgumentNullException ("file");
+            long oldPosition = file.Position;
+            try
+            {
+                file.Position = 0;
+                MapDocument document = ParseDocument (ReadAll (file.AsStream));
+                byte[] body = Utf8.GetBytes (SerializeText (document));
+                byte[] preamble = Encoding.UTF8.GetPreamble();
+                var result = new byte[preamble.Length + body.Length];
+                Buffer.BlockCopy (preamble, 0, result, 0, preamble.Length);
+                Buffer.BlockCopy (body, 0, result, preamble.Length, body.Length);
+                return new BinMemoryStream (result, file.Name);
+            }
+            finally
+            {
+                file.Position = oldPosition;
+            }
+        }
+
+        public override Stream ConvertBack (IBinaryStream file)
+        {
+            if (null == file)
+                throw new ArgumentNullException ("file");
+            string textPath = file.Name;
+            if (string.IsNullOrEmpty (textPath) || !textPath.EndsWith (".txt", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException ("Silky MAP import requires an exported .MAP.txt file beside its original .MAP template.");
+            string templatePath = textPath.Substring (0, textPath.Length - 4);
+            if (!File.Exists (templatePath))
+                throw new FileNotFoundException ("The original MAP template is required for safe reassembly.", templatePath);
+
+            long oldPosition = file.Position;
+            try
+            {
+                file.Position = 0;
+                string text = ReadUtf8Text (file.AsStream);
+                byte[] original = File.ReadAllBytes (templatePath);
+                byte[] rebuilt = CompileToBytes (original, text);
+                return new BinMemoryStream (rebuilt, templatePath);
+            }
+            finally
+            {
+                file.Position = oldPosition;
+            }
+        }
+
+        internal static byte[] CompileToBytes (byte[] original, string translatedText)
+        {
+            MapDocument document = ParseDocument (original);
+            string[] translated = ParseText (translatedText, document);
+            bool changed = false;
+            for (int i = 0; i < document.Records.Count; ++i)
+            {
+                if (!string.Equals (document.Records[i].Text, translated[i], StringComparison.Ordinal))
+                    changed = true;
+            }
+            if (!changed)
+                return (byte[])original.Clone();
+
+            using (var output = new MemoryStream (original.Length))
+            {
+                output.Write (original, 0, original.Length);
+                var changedOffsets = new List<KeyValuePair<int, uint>>();
+                for (int i = 0; i < document.Records.Count; ++i)
+                {
+                    if (string.Equals (document.Records[i].Text, translated[i], StringComparison.Ordinal))
+                        continue;
+
+                    byte[] encoded;
+                    try
+                    {
+                        encoded = Utf16LE.GetBytes (translated[i]);
+                    }
+                    catch (EncoderFallbackException X)
+                    {
+                        throw new InvalidDataException ("MAP text contains an invalid Unicode sequence at row " + i + ".", X);
+                    }
+                    // UTF-16LE string starts must remain 2-byte aligned even
+                    // when an unusual original file has an odd trailing byte.
+                    if (0 != (output.Position & 1))
+                    {
+                        if (output.Position >= int.MaxValue)
+                            throw new InvalidDataException ("Rebuilt MAP exceeds the supported in-memory size limit.");
+                        output.WriteByte (0);
+                    }
+                    long newEnd = output.Position + encoded.Length + 2L;
+                    if (output.Position > uint.MaxValue || newEnd > uint.MaxValue || newEnd > int.MaxValue)
+                        throw new InvalidDataException ("Rebuilt MAP exceeds the supported 32-bit offset or in-memory size limit.");
+
+                    uint newOffset = (uint)output.Position;
+                    output.Write (encoded, 0, encoded.Length);
+                    output.WriteByte (0);
+                    output.WriteByte (0);
+                    changedOffsets.Add (new KeyValuePair<int, uint> (checked (4 + i * 8 + 4), newOffset));
+                }
+
+                byte[] rebuilt = output.ToArray();
+                foreach (var item in changedOffsets)
+                    WriteUInt32LE (rebuilt, item.Key, item.Value);
+
+                // Reparse the final bytes and verify every immutable ID and
+                // every translated string before returning a rebuilt member.
+                MapDocument verified = ParseDocument (rebuilt);
+                if (verified.Count != document.Count)
+                    throw new InvalidDataException ("Rebuilt MAP record count verification failed.");
+                for (int i = 0; i < document.Records.Count; ++i)
+                {
+                    if (verified.Records[i].Id != document.Records[i].Id ||
+                        !string.Equals (verified.Records[i].Text, translated[i], StringComparison.Ordinal))
+                        throw new InvalidDataException ("Rebuilt MAP verification failed at row " + i + ".");
+                }
+                return rebuilt;
+            }
+        }
+
+        static MapDocument ParseDocument (byte[] data)
+        {
+            if (null == data || data.Length < 4)
+                throw new InvalidDataException ("MAP file is too short.");
+            uint count = ReadUInt32LE (data, 0);
+            long tableEnd = 4L + (long)count * 8;
+            if (count == 0 || count > MaxRecords || tableEnd > data.Length)
+                throw new InvalidDataException ("Invalid MAP record table size.");
+
+            var document = new MapDocument
+            {
+                Count = count,
+                SourceSha256 = ComputeSha256 (data),
+                Records = new List<MapRecord> ((int)count),
+            };
+            for (int i = 0; i < (int)count; ++i)
+            {
+                int recordOffset = checked (4 + i * 8);
+                uint id = ReadUInt32LE (data, recordOffset);
+                uint stringOffset = ReadUInt32LE (data, recordOffset + 4);
+                if (stringOffset < tableEnd || (stringOffset & 1) != 0 || stringOffset > data.Length - 2)
+                    throw new InvalidDataException ("MAP string offset is outside the UTF-16LE string pool at row " + i + ".");
+
+                int end = (int)stringOffset;
+                while (end <= data.Length - 2 && (data[end] != 0 || data[end + 1] != 0))
+                    end += 2;
+                if (end > data.Length - 2)
+                    throw new InvalidDataException ("MAP string is missing its UTF-16LE terminator at row " + i + ".");
+
+                string value;
+                try
+                {
+                    value = Utf16LE.GetString (data, (int)stringOffset, end - (int)stringOffset);
+                }
+                catch (DecoderFallbackException X)
+                {
+                    throw new InvalidDataException ("MAP string contains invalid UTF-16LE at row " + i + ".", X);
+                }
+                document.Records.Add (new MapRecord { Id = id, Offset = stringOffset, Text = value });
+            }
+            return document;
+        }
+
+        static string SerializeText (MapDocument document)
+        {
+            var output = new StringBuilder();
+            output.AppendLine (TextHeader);
+            output.Append ("#COUNT\t").AppendLine (document.Count.ToString (System.Globalization.CultureInfo.InvariantCulture));
+            output.Append ("#SOURCE_SHA256\t").AppendLine (document.SourceSha256);
+            output.AppendLine (FieldsHeader);
+            for (int i = 0; i < document.Records.Count; ++i)
+            {
+                MapRecord record = document.Records[i];
+                output.Append (i.ToString (System.Globalization.CultureInfo.InvariantCulture)).Append ('\t');
+                output.Append (record.Id.ToString (System.Globalization.CultureInfo.InvariantCulture)).Append ('\t');
+                output.Append ("0x").Append (record.Offset.ToString ("X8", System.Globalization.CultureInfo.InvariantCulture)).Append ('\t');
+                output.AppendLine (EscapeCell (record.Text));
+            }
+            return output.ToString();
+        }
+
+        static string[] ParseText (string text, MapDocument original)
+        {
+            if (null == text)
+                throw new InvalidDataException ("MAP translation text is empty.");
+            // ReadUtf8TextFile / ReadUtf8Text remove one UTF-8 preamble. Do not
+            // strip another here: a duplicate BOM must remain visible and fail
+            // the exact header check below.
+
+            using (var reader = new StringReader (text))
+            {
+                if (!string.Equals (reader.ReadLine(), TextHeader, StringComparison.Ordinal))
+                    throw new InvalidDataException ("Invalid MAP translation header.");
+                string countLine = reader.ReadLine();
+                if (null == countLine)
+                    throw new InvalidDataException ("MAP translation count is missing.");
+                string[] countFields = countLine.Split ('\t');
+                uint count;
+                if (countFields.Length != 2 || countFields[0] != "#COUNT" ||
+                    !uint.TryParse (countFields[1], System.Globalization.NumberStyles.None,
+                                    System.Globalization.CultureInfo.InvariantCulture, out count) || count != original.Count)
+                    throw new InvalidDataException ("MAP translation record count does not match the original file.");
+                string sourceHashLine = reader.ReadLine();
+                if (null == sourceHashLine || !sourceHashLine.StartsWith ("#SOURCE_SHA256\t", StringComparison.Ordinal))
+                    throw new InvalidDataException ("MAP source fingerprint is missing.");
+                string sourceHash = sourceHashLine.Substring ("#SOURCE_SHA256\t".Length);
+                if (!string.Equals (sourceHash, original.SourceSha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException ("MAP translation sidecar does not match the exact original binary template.");
+                if (!string.Equals (reader.ReadLine(), FieldsHeader, StringComparison.Ordinal))
+                    throw new InvalidDataException ("Invalid MAP translation field header.");
+
+                var values = new string[original.Records.Count];
+                for (int i = 0; i < original.Records.Count; ++i)
+                {
+                    string line = reader.ReadLine();
+                    if (null == line)
+                        throw new InvalidDataException ("MAP translation is missing row " + i + ".");
+                    string[] fields = line.Split ('\t');
+                    uint index, id, offset;
+                    if (fields.Length != 4 ||
+                        !uint.TryParse (fields[0], System.Globalization.NumberStyles.None,
+                                        System.Globalization.CultureInfo.InvariantCulture, out index) || index != (uint)i ||
+                        !uint.TryParse (fields[1], System.Globalization.NumberStyles.None,
+                                        System.Globalization.CultureInfo.InvariantCulture, out id) || id != original.Records[i].Id ||
+                        fields[2].Length != 10 || !fields[2].StartsWith ("0x", StringComparison.OrdinalIgnoreCase) ||
+                        !uint.TryParse (fields[2].Substring (2), System.Globalization.NumberStyles.HexNumber,
+                                        System.Globalization.CultureInfo.InvariantCulture, out offset) || offset != original.Records[i].Offset)
+                        throw new InvalidDataException ("MAP row order, ID, original offset or field count changed at row " + i + ".");
+                    values[i] = UnescapeCell (fields[3], i);
+                }
+                if (null != reader.ReadLine())
+                    throw new InvalidDataException ("MAP translation contains unexpected extra rows.");
+                return values;
+            }
+        }
+
+        static string EscapeCell (string value)
+        {
+            var output = new StringBuilder (value.Length);
+            foreach (char c in value)
+            {
+                switch (c)
+                {
+                case '\\': output.Append ("\\\\"); break;
+                case '\t': output.Append ("\\t"); break;
+                case '\r': output.Append ("\\r"); break;
+                case '\n': output.Append ("\\n"); break;
+                case '\0': throw new InvalidDataException ("MAP strings cannot contain NUL characters.");
+                default: output.Append (c); break;
+                }
+            }
+            return output.ToString();
+        }
+
+        static string UnescapeCell (string value, int row)
+        {
+            var output = new StringBuilder (value.Length);
+            for (int i = 0; i < value.Length; ++i)
+            {
+                char c = value[i];
+                if (c == '\0')
+                    throw new InvalidDataException ("MAP translation contains a NUL character at row " + row + ".");
+                if (c != '\\')
+                {
+                    output.Append (c);
+                    continue;
+                }
+                if (++i >= value.Length)
+                    throw new InvalidDataException ("MAP translation ends with an incomplete escape at row " + row + ".");
+                switch (value[i])
+                {
+                case '\\': output.Append ('\\'); break;
+                case 't': output.Append ('\t'); break;
+                case 'r': output.Append ('\r'); break;
+                case 'n': output.Append ('\n'); break;
+                default: throw new InvalidDataException ("Unsupported MAP text escape at row " + row + ".");
+                }
+            }
+            try
+            {
+                Utf16LE.GetByteCount (output.ToString());
+            }
+            catch (EncoderFallbackException X)
+            {
+                throw new InvalidDataException ("MAP translation contains an invalid Unicode sequence at row " + row + ".", X);
+            }
+            return output.ToString();
+        }
+
+        static string ComputeSha256 (byte[] data)
+        {
+            using (var sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash (data);
+                var output = new StringBuilder (hash.Length * 2);
+                foreach (byte value in hash)
+                    output.Append (value.ToString ("X2", System.Globalization.CultureInfo.InvariantCulture));
+                return output.ToString();
+            }
+        }
+
+        internal static string ReadUtf8TextFile (string path)
+        {
+            byte[] bytes = File.ReadAllBytes (path);
+            int offset = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0;
+            try
+            {
+                return Utf8.GetString (bytes, offset, bytes.Length - offset);
+            }
+            catch (DecoderFallbackException X)
+            {
+                throw new InvalidDataException ("MAP translation sidecar must be valid UTF-8.", X);
+            }
+        }
+
+        static string ReadUtf8Text (Stream input)
+        {
+            byte[] bytes = ReadAll (input);
+            int offset = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0;
+            try
+            {
+                return Utf8.GetString (bytes, offset, bytes.Length - offset);
+            }
+            catch (DecoderFallbackException X)
+            {
+                throw new InvalidDataException ("MAP translation sidecar must be valid UTF-8.", X);
+            }
+        }
+
+        static byte[] ReadAll (Stream input)
+        {
+            if (null == input)
+                throw new ArgumentNullException ("input");
+            if (input.CanSeek)
+                input.Position = 0;
+            using (var copy = new MemoryStream())
+            {
+                input.CopyTo (copy);
+                return copy.ToArray();
+            }
+        }
+
+        static uint ReadUInt32LE (byte[] data, int offset)
+        {
+            if (null == data || offset < 0 || offset > data.Length - 4)
+                throw new InvalidDataException ("Incomplete MAP table field.");
+            return (uint)data[offset] | ((uint)data[offset + 1] << 8) |
+                   ((uint)data[offset + 2] << 16) | ((uint)data[offset + 3] << 24);
+        }
+
+        static void WriteUInt32LE (byte[] data, int offset, uint value)
+        {
+            if (null == data || offset < 0 || offset > data.Length - 4)
+                throw new InvalidDataException ("Incomplete MAP output table field.");
             data[offset] = (byte)value;
             data[offset + 1] = (byte)(value >> 8);
             data[offset + 2] = (byte)(value >> 16);

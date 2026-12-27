@@ -100,6 +100,35 @@ Silky AI6WIN HLG 翻譯／回填（繁體中文）
 請勿刪除原始 `.HLG` 模板；缺少模板、欄位格式錯誤、索引順序或筆數改變、
 無效 UTF-8、未終止字串及錯誤位移都會被拒絕。正式測試前請先備份原始封包。
 
+Silky AI6WIN MAP translation
+-----------------------------
+
+The Silky AI6WIN ARC handler also exports `.MAP` string tables as UTF-8-with-BOM
+`.MAP.txt` sidecars while preserving the original binary `.MAP` members. The
+sidecar keeps the source row order, numeric ID and original offset as immutable
+columns, and embeds a SHA-256 fingerprint of the exact original MAP bytes; only
+the final `TEXT` column is editable. A sidecar copied from a different or changed
+MAP template is rejected. Keep the binary template and its sidecar together when
+rebuilding the ARC. The writer appends changed
+UTF-16LE strings to the original MAP, updates only the affected offset fields,
+and reparses the result to verify all IDs and strings. An unchanged sidecar
+returns a byte-identical MAP member. The `.MAP.txt` sidecar is consumed by the
+ARC writer and is not stored as a separate archive member.
+
+Silky AI6WIN MAP 翻譯／回填（繁體中文）
+--------------------------------------
+
+解包 Silky AI6WIN 封包時，每個有效 `.MAP` 會同時保留原始二進位檔，並產生
+UTF-8 BOM 的 `.MAP.txt`。文字檔中的 `INDEX`、`ID`、`OFFSET`、筆數、列順序
+及來源 SHA-256 都是驗證欄位；只有最後的 `TEXT` 欄可以修改。請勿刪除、
+重排或手動修改這些欄位，也不要將其他 MAP 的文字檔套用到不同原始檔。
+
+回填時將原始 `.MAP` 與對應 `.MAP.txt` 一起選取建立 `ARC/AI6WIN-SILKY`。
+程式會把變更字串以 UTF-16LE 附加到原始資料尾端，只更新該列的字串位移，
+保留原 ID、原始資料與未知尾端，並在寫入 ARC 前重新解析及逐列核對。
+未修改的 MAP 會維持二進位完全一致；`.MAP.txt` 會被當成翻譯資料消耗，
+不會成為封包中的額外成員。
+
 Known limitations in the inspected AI6WIN sample
 ------------------------------------------------
 
