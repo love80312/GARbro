@@ -37,6 +37,96 @@ their names extension (so it's not always correct).  If types are misapplied,
 it could be changed by selecting files and assigning type manually via context
 menu 'Assign file type'.
 
+Silky AI6WIN HLG translation
+----------------------------
+
+The AI6WIN-SILKY ARC handler supports exporting and rebuilding the multilingual
+string tables stored in `.HLG` members. This is separate from the read-only
+`.MAP` and `.AREA` previews.
+
+1. Open the Silky AI6WIN archive and extract the members with `F4`. For each
+   valid `.HLG` member, GARbro writes both the original binary `.HLG` file and
+   a UTF-8-with-BOM `.HLG.txt` translation sidecar next to it.
+2. Edit the `.HLG.txt` sidecar in a UTF-8-capable text editor. Keep the header,
+   `#COUNT` value, row count, row order, and row indexes unchanged. The three
+   columns are Japanese (`JA`), English (`EN`), and Simplified Chinese (`ZH`).
+   The header and each row are tab-separated; the file begins with these lines
+   (the separators shown between fields are literal tab characters):
+
+   ```text
+   #GARbro-SILKY-HLG<TAB>1
+   #COUNT<TAB>42
+   #FIELDS<TAB>INDEX<TAB>JA<TAB>EN<TAB>ZH
+   0<TAB>Japanese text<TAB>English text<TAB>Simplified Chinese text
+   ```
+
+   Replace each `<TAB>` marker in this example with one actual tab character;
+   do not type the marker itself. Empty cells are allowed. The text format
+   escapes backslash, tab, carriage return, and line feed as `\\`, `\t`, `\r`,
+   and `\n` respectively. Do not insert a literal NUL character.
+3. Keep each edited `.HLG.txt` beside its matching original `.HLG` template.
+   Use `Ctrl+A` to select the extracted original members and their sidecars,
+   then create an `ARC/AI6WIN-SILKY` archive with `F3`. GARbro consumes the matching `.HLG.txt` sidecar as translation
+   data and does not add the sidecar itself as an archive member.
+4. HLG string offsets are updated for edited text. The rebuilt table is parsed
+   again and its record count and all three language strings are checked before
+   the member is accepted. The ARC writer then applies the existing Silky LZSS
+   compression path, falling back to uncompressed storage when compression
+   would make the member larger.
+
+Do not remove the original `.HLG` template before rebuilding. Missing templates,
+changed row counts or indexes, malformed escapes, invalid UTF-8, and invalid
+HLG offsets are rejected instead of silently producing a partially rebuilt
+string table. Keep a backup of the original archive before testing translated
+files in the game.
+
+Silky AI6WIN HLG 翻譯／回填（繁體中文）
+-----------------------------------------
+
+1. 在 GARbro 開啟 `ARC/AI6WIN-SILKY` 封包並按 `F4` 解包。有效的 `.HLG`
+   會同時輸出原始二進位檔及同目錄的 `.HLG.txt`。
+2. 使用 UTF-8 編輯器修改 `.HLG.txt`。請保留檔頭、`#COUNT`、欄位名稱、
+   列數及原始索引順序；三欄依序為日文 `JA`、英文 `EN`、簡體中文 `ZH`。
+   可以保留空欄，但不可新增、刪除或重排資料列。
+3. `\\`、`\t`、`\r`、`\n` 分別代表反斜線、定位字元、回車及換行；
+   不可在字串中放入 NUL。修改後的 `.HLG.txt` 必須與對應原始 `.HLG`
+   放在一起。在解包資料夾按 `Ctrl+A` 全選原始成員與 sidecar，再按 `F3`，
+   並選擇 `ARC/AI6WIN-SILKY` 格式。
+4. 回填會保留原始資料區及未知尾端資料，將修改後的 UTF-8 字串附加到檔尾，
+   更新相應的字串位移，再重新解析並核對筆數及三語內容。sidecar 不會成為
+   ARC 成員；封包 writer 仍使用原有 Silky LZSS 壓縮與較大時改存原始資料的
+   fallback。
+
+請勿刪除原始 `.HLG` 模板；缺少模板、欄位格式錯誤、索引順序或筆數改變、
+無效 UTF-8、未終止字串及錯誤位移都會被拒絕。正式測試前請先備份原始封包。
+
+Known limitations in the inspected AI6WIN sample
+------------------------------------------------
+
+- The five `.MP3` members in the inspected `data.arc` sample do not begin with
+  standard MPEG Layer III frame sync data. They are not currently recognized by
+  GARbro's normal MP3 audio reader, so playback or audio preview is not supported
+  for these members. They are extracted as raw binary data; renaming them or
+  forcing the audio type will not make them valid MP3 streams. Their internal
+  audio/container format still requires separate analysis.
+- Silky MES translation sidecars already expose the speaker/name field as
+  `N=+name`; `N=-` means the record has no name field. HLG tables contain only
+  the three language columns described above and do not provide this MES `N=`
+  field. The inspected `data.arc` contains 42 members (AREA, HLG, MAP, and MP3)
+  but no MES members, so it cannot provide a verified list of MES speaker names.
+  `SYSTEM_TW.MAP` currently has about 14 name-like candidates, but they have
+  not yet been cross-checked against MES `N=` records or confirmed as character
+  identities.
+
+目前樣本限制（繁體中文）：
+
+- 這份 `data.arc` 的五個 `.MP3` 成員沒有標準 MPEG Layer III frame sync，
+  GARbro 目前不能將它們當一般 MP3 播放或預覽；現階段只保留原始二進位解包，
+  尚未加入未經驗證的解碼器。
+- MES 匯出文字中的 `N=+名稱` 是角色／說話者名稱欄位，`N=-` 表示該筆沒有名稱欄位。
+  目前檢查的 `data.arc` 沒有 MES 成員，因此無法從它直接取得已確認的 `N=` 名單。
+  `SYSTEM_TW.MAP` 約有 14 筆疑似人名線索，但尚未與 MES 名稱欄位交叉確認。
+
 GUI Hotkeys
 -----------
 

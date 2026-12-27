@@ -5,10 +5,10 @@
 // Copyright (C) 2014-2017 by morkt
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to
-// deal in the Software without restriction, including without limitation the
-// rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
-// sell copies of the Software, and to permit persons to whom the Software is
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
 // furnished to do so, subject to the following conditions:
 //
 // The above copyright notice and this permission notice shall be included in
@@ -21,7 +21,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-//
 
 using System;
 using System.IO;
@@ -326,8 +325,11 @@ namespace GARbro.GUI
             using (var output = CreateNewFile (entry.Name, true))
                 input.CopyTo (output);
 
-            if ("script" == entry.Type && ".mes" == Path.GetExtension (entry.Name).ToLowerInvariant())
+            string extension = Path.GetExtension (entry.Name).ToLowerInvariant();
+            if ("script" == entry.Type && ".mes" == extension)
                 ExportSilkyMesText (arc, entry);
+            else if (".hlg" == extension)
+                ExportSilkyHlgText (arc, entry);
         }
 
         void ExportSilkyMesText (ArcFile arc, Entry entry)
@@ -358,6 +360,34 @@ namespace GARbro.GUI
                         // The original binary MES is already exported; an existing
                         // text sidecar must not turn that successful extraction into
                         // a failed member.
+                    }
+                }
+            }
+        }
+
+        void ExportSilkyHlgText (ArcFile arc, Entry entry)
+        {
+            using (var binary = arc.OpenBinaryEntry (entry))
+            {
+                var script = ScriptFormat.FindFormat (binary);
+                if (null == script || "SILKY/HLG" != script.Tag)
+                    return;
+
+                binary.Position = 0;
+                using (var text = script.ConvertFrom (binary))
+                {
+                    try
+                    {
+                        using (var output = CreateNewFile (entry.Name + ".txt", true))
+                        {
+                            // ConvertFrom already returns UTF-8 text with a BOM.
+                            text.CopyTo (output);
+                        }
+                    }
+                    catch (SkipExistingFileException)
+                    {
+                        // Keep successful raw HLG extraction independent from an
+                        // already-existing translation sidecar.
                     }
                 }
             }

@@ -439,19 +439,32 @@ namespace GameRes.Formats.Silky
             }
 
             var translations = new Dictionary<string, string> (StringComparer.OrdinalIgnoreCase);
+            var hlgTranslations = new Dictionary<string, string> (StringComparer.OrdinalIgnoreCase);
             var sidecars = new HashSet<string> (StringComparer.OrdinalIgnoreCase);
             foreach (var entry in allEntries)
             {
-                if (!entry.Name.EndsWith (".mes.txt", StringComparison.OrdinalIgnoreCase))
-                    continue;
-                string sourceName = entry.Name.Substring (0, entry.Name.Length - 4);
-                Entry sourceEntry;
-                if (!byName.TryGetValue (sourceName, out sourceEntry))
-                    throw new InvalidDataException ("MES translation file has no original template: " + entry.Name);
-                if (!sourceName.EndsWith (".mes", StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException ("Invalid MES translation sidecar: " + entry.Name);
-                translations[sourceEntry.Name] = entry.Name;
-                sidecars.Add (entry.Name);
+                if (entry.Name.EndsWith (".mes.txt", StringComparison.OrdinalIgnoreCase))
+                {
+                    string sourceName = entry.Name.Substring (0, entry.Name.Length - 4);
+                    Entry sourceEntry;
+                    if (!byName.TryGetValue (sourceName, out sourceEntry))
+                        throw new InvalidDataException ("MES translation file has no original template: " + entry.Name);
+                    if (!sourceName.EndsWith (".mes", StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException ("Invalid MES translation sidecar: " + entry.Name);
+                    translations[sourceEntry.Name] = entry.Name;
+                    sidecars.Add (entry.Name);
+                }
+                else if (entry.Name.EndsWith (".hlg.txt", StringComparison.OrdinalIgnoreCase))
+                {
+                    string sourceName = entry.Name.Substring (0, entry.Name.Length - 4);
+                    Entry sourceEntry;
+                    if (!byName.TryGetValue (sourceName, out sourceEntry))
+                        throw new InvalidDataException ("HLG translation file has no original template: " + entry.Name);
+                    if (!sourceName.EndsWith (".hlg", StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException ("Invalid HLG translation sidecar: " + entry.Name);
+                    hlgTranslations[sourceEntry.Name] = entry.Name;
+                    sidecars.Add (entry.Name);
+                }
             }
 
             var entries = allEntries.Where (e => !sidecars.Contains (e.Name)).ToList();
@@ -525,6 +538,12 @@ namespace GameRes.Formats.Silky
                     byte[] original = ReadMemberBytes (record.Source.Name, record.Name);
                     string translatedText = File.ReadAllText (translationPath, new UTF8Encoding (false, true));
                     data = SilkyMesScriptFormat.CompileToBytes (original, translatedText);
+                }
+                else if (hlgTranslations.TryGetValue (record.Source.Name, out translationPath))
+                {
+                    byte[] original = ReadMemberBytes (record.Source.Name, record.Name);
+                    string translatedText = SilkyHlgScriptFormat.ReadUtf8TextFile (translationPath);
+                    data = SilkyHlgScriptFormat.CompileToBytes (original, translatedText);
                 }
 
                 string extension = Path.GetExtension (record.Name).TrimStart ('.').ToLowerInvariant();
@@ -775,6 +794,390 @@ namespace GameRes.Formats.Silky
         static int MakeKey (byte[] input, int position)
         {
             return (input[position] << 16) | (input[position + 1] << 8) | input[position + 2];
+        }
+    }
+
+    /// <summary>
+    /// Lossless-structure-aware text conversion for Silky HLG language tables.
+    /// The original table and all existing bytes are retained; changed strings
+    /// are appended and only their corresponding absolute offsets are updated.
+    /// </summary>
+    [Export(typeof(ScriptFormat))]
+    public class SilkyHlgScriptFormat : GenericScriptFormat
+    {
+        const string TextHeader = "#GARbro-SILKY-HLG\t1";
+        const string FieldsHeader = "#FIELDS\tINDEX\tJA\tEN\tZH";
+        const uint MaxRecords = 0x10000;
+        static readonly Encoding Utf8 = new UTF8Encoding (false, true);
+
+        sealed class HlgDocument
+        {
+            public uint Count;
+            public string[][] Values;
+        }
+
+        // HLG is a string-table resource, not a MES dialogue script. Keep its
+        // generic entry type so the existing "Extract text" filter does not
+        // unexpectedly suppress binary HLG members.
+        public override string Type { get { return string.Empty; } }
+        public override string Tag { get { return "SILKY/HLG"; } }
+        public override string Description { get { return "Silky Engine HLG multilingual string table"; } }
+        public override uint Signature { get { return 0; } }
+
+        public SilkyHlgScriptFormat ()
+        {
+            Extensions = new[] { "hlg" };
+        }
+
+        public override bool IsScript (IBinaryStream file)
+        {
+            if (null == file)
+                return false;
+            long oldPosition = file.Position;
+            try
+            {
+                file.Position = 0;
+                ParseDocument (ReadAll (file.AsStream));
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                file.Position = oldPosition;
+            }
+        }
+
+        public override Stream ConvertFrom (IBinaryStream file)
+        {
+            if (null == file)
+                throw new ArgumentNullException ("file");
+            long oldPosition = file.Position;
+            try
+            {
+                file.Position = 0;
+                HlgDocument document = ParseDocument (ReadAll (file.AsStream));
+                byte[] body = Utf8.GetBytes (SerializeText (document));
+                byte[] preamble = Encoding.UTF8.GetPreamble();
+                var result = new byte[preamble.Length + body.Length];
+                Buffer.BlockCopy (preamble, 0, result, 0, preamble.Length);
+                Buffer.BlockCopy (body, 0, result, preamble.Length, body.Length);
+                return new BinMemoryStream (result, file.Name);
+            }
+            finally
+            {
+                file.Position = oldPosition;
+            }
+        }
+
+        public override Stream ConvertBack (IBinaryStream file)
+        {
+            if (null == file)
+                throw new ArgumentNullException ("file");
+            string textPath = file.Name;
+            if (string.IsNullOrEmpty (textPath) || !textPath.EndsWith (".txt", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException ("Silky HLG import requires an exported .HLG.txt file beside its original .HLG template.");
+            string templatePath = textPath.Substring (0, textPath.Length - 4);
+            if (!File.Exists (templatePath))
+                throw new FileNotFoundException ("The original HLG template is required for safe reassembly.", templatePath);
+
+            long oldPosition = file.Position;
+            try
+            {
+                file.Position = 0;
+                string text = ReadUtf8Text (file.AsStream);
+                byte[] original = File.ReadAllBytes (templatePath);
+                byte[] rebuilt = CompileToBytes (original, text);
+                return new BinMemoryStream (rebuilt, templatePath);
+            }
+            finally
+            {
+                file.Position = oldPosition;
+            }
+        }
+
+        internal static byte[] CompileToBytes (byte[] original, string translatedText)
+        {
+            HlgDocument document = ParseDocument (original);
+            string[][] translated = ParseText (translatedText, document.Count);
+            bool changed = false;
+            for (int i = 0; i < (int)document.Count; ++i)
+            {
+                for (int language = 0; language < 3; ++language)
+                {
+                    if (!string.Equals (document.Values[i][language], translated[i][language], StringComparison.Ordinal))
+                        changed = true;
+                }
+            }
+            if (!changed)
+                return (byte[])original.Clone();
+
+            using (var output = new MemoryStream (original.Length))
+            {
+                output.Write (original, 0, original.Length);
+                var changedOffsets = new List<KeyValuePair<int, uint>>();
+                for (int i = 0; i < (int)document.Count; ++i)
+                {
+                    for (int language = 0; language < 3; ++language)
+                    {
+                        if (string.Equals (document.Values[i][language], translated[i][language], StringComparison.Ordinal))
+                            continue;
+
+                        byte[] encoded;
+                        try
+                        {
+                            encoded = Utf8.GetBytes (translated[i][language]);
+                        }
+                        catch (EncoderFallbackException X)
+                        {
+                            throw new InvalidDataException ("HLG text contains an invalid Unicode sequence at record " + i + ".", X);
+                        }
+                        if (output.Position > uint.MaxValue || output.Position + encoded.Length + 1L > uint.MaxValue)
+                            throw new InvalidDataException ("Rebuilt HLG exceeds the 32-bit string-offset limit.");
+
+                        uint newOffset = (uint)output.Position;
+                        output.Write (encoded, 0, encoded.Length);
+                        output.WriteByte (0);
+                        int offsetField = checked (4 + (i * 3 + language) * 4);
+                        changedOffsets.Add (new KeyValuePair<int, uint> (offsetField, newOffset));
+                    }
+                }
+
+                if (output.Length > int.MaxValue)
+                    throw new InvalidDataException ("Rebuilt HLG exceeds the supported in-memory size limit.");
+                byte[] rebuilt = output.ToArray();
+                foreach (var item in changedOffsets)
+                    WriteUInt32LE (rebuilt, item.Key, item.Value);
+
+                // A second strict parse is mandatory before the rebuilt bytes are accepted.
+                HlgDocument verified = ParseDocument (rebuilt);
+                if (verified.Count != document.Count)
+                    throw new InvalidDataException ("Rebuilt HLG record count verification failed.");
+                for (int i = 0; i < (int)document.Count; ++i)
+                {
+                    for (int language = 0; language < 3; ++language)
+                    {
+                        if (!string.Equals (verified.Values[i][language], translated[i][language], StringComparison.Ordinal))
+                            throw new InvalidDataException ("Rebuilt HLG string verification failed at record " + i + ", language " + language + ".");
+                    }
+                }
+                return rebuilt;
+            }
+        }
+
+        static HlgDocument ParseDocument (byte[] data)
+        {
+            if (null == data || data.Length < 4)
+                throw new InvalidDataException ("HLG file is too short.");
+            uint count = ReadUInt32LE (data, 0);
+            long tableEnd = 4L + (long)count * 12;
+            if (count == 0 || count > MaxRecords || tableEnd > data.Length)
+                throw new InvalidDataException ("Invalid HLG record table size.");
+
+            var document = new HlgDocument
+            {
+                Count = count,
+                Values = new string[(int)count][],
+            };
+            for (int i = 0; i < (int)count; ++i)
+            {
+                document.Values[i] = new string[3];
+                for (int language = 0; language < 3; ++language)
+                {
+                    int fieldOffset = checked (4 + (i * 3 + language) * 4);
+                    uint stringOffset = ReadUInt32LE (data, fieldOffset);
+                    if (stringOffset < tableEnd || stringOffset >= data.Length)
+                        throw new InvalidDataException ("HLG string offset is outside the string pool at record " + i + ".");
+
+                    int end = (int)stringOffset;
+                    while (end < data.Length && data[end] != 0)
+                        ++end;
+                    if (end >= data.Length)
+                        throw new InvalidDataException ("HLG string is missing its NUL terminator at record " + i + ".");
+                    document.Values[i][language] = Utf8.GetString (data, (int)stringOffset, end - (int)stringOffset);
+                }
+            }
+            return document;
+        }
+
+        static string SerializeText (HlgDocument document)
+        {
+            var output = new StringBuilder();
+            output.AppendLine (TextHeader);
+            output.Append ("#COUNT\t").AppendLine (document.Count.ToString (System.Globalization.CultureInfo.InvariantCulture));
+            output.AppendLine (FieldsHeader);
+            for (int i = 0; i < (int)document.Count; ++i)
+            {
+                output.Append (i.ToString (System.Globalization.CultureInfo.InvariantCulture)).Append ('\t');
+                output.Append (EscapeCell (document.Values[i][0])).Append ('\t');
+                output.Append (EscapeCell (document.Values[i][1])).Append ('\t');
+                output.AppendLine (EscapeCell (document.Values[i][2]));
+            }
+            return output.ToString();
+        }
+
+        static string[][] ParseText (string text, uint expectedCount)
+        {
+            if (null == text)
+                throw new InvalidDataException ("HLG translation text is empty.");
+            if (text.Length > 0 && text[0] == '\uFEFF')
+                text = text.Substring (1);
+
+            using (var reader = new StringReader (text))
+            {
+                if (!string.Equals (reader.ReadLine(), TextHeader, StringComparison.Ordinal))
+                    throw new InvalidDataException ("Invalid HLG translation header.");
+                string countLine = reader.ReadLine();
+                if (null == countLine)
+                    throw new InvalidDataException ("HLG translation count is missing.");
+                string[] countFields = countLine.Split ('\t');
+                uint count;
+                if (countFields.Length != 2 || countFields[0] != "#COUNT" ||
+                    !uint.TryParse (countFields[1], System.Globalization.NumberStyles.None,
+                                    System.Globalization.CultureInfo.InvariantCulture, out count) || count != expectedCount)
+                    throw new InvalidDataException ("HLG translation record count does not match the original file.");
+                if (!string.Equals (reader.ReadLine(), FieldsHeader, StringComparison.Ordinal))
+                    throw new InvalidDataException ("Invalid HLG translation field header.");
+
+                var values = new string[(int)expectedCount][];
+                for (int i = 0; i < (int)expectedCount; ++i)
+                {
+                    string line = reader.ReadLine();
+                    if (null == line)
+                        throw new InvalidDataException ("HLG translation is missing record " + i + ".");
+                    string[] fields = line.Split ('\t');
+                    uint index;
+                    if (fields.Length != 4 ||
+                        !uint.TryParse (fields[0], System.Globalization.NumberStyles.None,
+                                        System.Globalization.CultureInfo.InvariantCulture, out index) || index != (uint)i)
+                        throw new InvalidDataException ("HLG translation row order or column count changed at record " + i + ".");
+                    values[i] = new string[3];
+                    for (int language = 0; language < 3; ++language)
+                        values[i][language] = UnescapeCell (fields[language + 1], i);
+                }
+                if (null != reader.ReadLine())
+                    throw new InvalidDataException ("HLG translation contains unexpected extra rows.");
+                return values;
+            }
+        }
+
+        static string EscapeCell (string value)
+        {
+            var output = new StringBuilder (value.Length);
+            foreach (char c in value)
+            {
+                switch (c)
+                {
+                case '\\': output.Append ("\\\\"); break;
+                case '\t': output.Append ("\\t"); break;
+                case '\r': output.Append ("\\r"); break;
+                case '\n': output.Append ("\\n"); break;
+                case '\0': throw new InvalidDataException ("HLG strings cannot contain NUL characters.");
+                default: output.Append (c); break;
+                }
+            }
+            return output.ToString();
+        }
+
+        static string UnescapeCell (string value, int record)
+        {
+            var output = new StringBuilder (value.Length);
+            for (int i = 0; i < value.Length; ++i)
+            {
+                char c = value[i];
+                if (c == '\0')
+                    throw new InvalidDataException ("HLG text contains a NUL character at record " + record + ".");
+                if (c != '\\')
+                {
+                    output.Append (c);
+                    continue;
+                }
+                if (++i >= value.Length)
+                    throw new InvalidDataException ("HLG text ends with an incomplete escape at record " + record + ".");
+                switch (value[i])
+                {
+                case '\\': output.Append ('\\'); break;
+                case 't': output.Append ('\t'); break;
+                case 'r': output.Append ('\r'); break;
+                case 'n': output.Append ('\n'); break;
+                default: throw new InvalidDataException ("Unsupported HLG text escape at record " + record + ".");
+                }
+            }
+            // Reject invalid surrogate sequences before any bytes are written.
+            try
+            {
+                Utf8.GetByteCount (output.ToString());
+            }
+            catch (EncoderFallbackException X)
+            {
+                throw new InvalidDataException ("HLG text contains an invalid Unicode sequence at record " + record + ".", X);
+            }
+            return output.ToString();
+        }
+
+        internal static string ReadUtf8TextFile (string path)
+        {
+            byte[] bytes = File.ReadAllBytes (path);
+            int offset = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0;
+            try
+            {
+                return Utf8.GetString (bytes, offset, bytes.Length - offset);
+            }
+            catch (DecoderFallbackException X)
+            {
+                throw new InvalidDataException ("HLG translation sidecar must be valid UTF-8.", X);
+            }
+        }
+
+        static string ReadUtf8Text (Stream input)
+        {
+            byte[] bytes = ReadAll (input);
+            int offset = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0;
+            try
+            {
+                return Utf8.GetString (bytes, offset, bytes.Length - offset);
+            }
+            catch (DecoderFallbackException X)
+            {
+                throw new InvalidDataException ("HLG translation sidecar must be valid UTF-8.", X);
+            }
+        }
+
+        static byte[] ReadAll (Stream input)
+        {
+            if (null == input)
+                throw new ArgumentNullException ("input");
+            if (input.CanSeek)
+                input.Position = 0;
+            using (var copy = new MemoryStream())
+            {
+                input.CopyTo (copy);
+                return copy.ToArray();
+            }
+        }
+
+        static uint ReadUInt32LE (byte[] data, int offset)
+        {
+            if (null == data || offset < 0 || offset > data.Length - 4)
+                throw new InvalidDataException ("Incomplete HLG table field.");
+            return (uint)data[offset] | ((uint)data[offset + 1] << 8) |
+                   ((uint)data[offset + 2] << 16) | ((uint)data[offset + 3] << 24);
+        }
+
+        static void WriteUInt32LE (byte[] data, int offset, uint value)
+        {
+            if (null == data || offset < 0 || offset > data.Length - 4)
+                throw new InvalidDataException ("Incomplete HLG output table field.");
+            data[offset] = (byte)value;
+            data[offset + 1] = (byte)(value >> 8);
+            data[offset + 2] = (byte)(value >> 16);
+            data[offset + 3] = (byte)(value >> 24);
         }
     }
 
