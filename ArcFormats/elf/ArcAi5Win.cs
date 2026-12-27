@@ -467,4 +467,194 @@ namespace GameRes.Formats.Elf
             base.Dispose (disposing);
         }
     }
+
+    /// <summary>
+    /// Silky Engine AI6WIN archives use a variable-length index. This is
+    /// distinct from the fixed 260-byte-name ARC variant handled above.
+    /// The first DWORD is the byte length of the index (excluding this DWORD).
+    /// </summary>
+    [Export(typeof(ArchiveFormat))]
+    [ExportMetadata("Priority", 10)]
+    public class ArcSilkyAI6Opener : ArchiveFormat
+    {
+        public override string Tag { get { return "ARC/AI6WIN-SILKY"; } }
+        public override string Description { get { return "Silky Engine AI6WIN variable-length LZSS archive"; } }
+        public override uint Signature { get { return 0; } }
+        public override bool IsHierarchic { get { return true; } }
+        public override bool CanWrite { get { return false; } }
+
+        public ArcSilkyAI6Opener ()
+        {
+            Extensions = new string[] { "arc" };
+        }
+
+        public override ArcFile TryOpen (ArcView file)
+        {
+            if (file.MaxOffset < 4)
+                return null;
+
+            // The first DWORD is the size of the variable-length index only.
+            // The first payload byte therefore starts at 4 + indexSize.
+            uint indexSize = ReadUInt32LE (file, 0);
+            if (indexSize < 14 || indexSize > file.MaxOffset - 4)
+                return null;
+
+            long indexEnd = 4L + indexSize;
+            var reader = new SilkyAI6ArcIndexReader (file, indexEnd);
+            var dir = reader.Read();
+            if (null == dir || 0 == dir.Count)
+                return null;
+            return new ArcFile (file, this, dir);
+        }
+
+        public override Stream OpenEntry (ArcFile arc, Entry entry)
+        {
+            var packed = entry as PackedEntry;
+            if (null == packed || !packed.IsPacked)
+                return base.OpenEntry (arc, entry);
+
+            var input = arc.File.CreateStream (entry.Offset, entry.Size, entry.Name);
+            try
+            {
+                // SilkyLZSS uses the same 4 KiB ring buffer, zero fill,
+                // initial position 0xFEE, LSB-first flags and 3..18 matches
+                // as GARbro's existing LzssStream implementation.
+                var decoder = new LzssStream (input);
+                return new Ai6WinLimitedStream (decoder, packed.UnpackedSize);
+            }
+            catch
+            {
+                input.Dispose();
+                throw;
+            }
+        }
+
+        static uint ReadUInt32LE (ArcView file, long offset)
+        {
+            byte[] data = file.View.ReadBytes (offset, 4);
+            if (data.Length != 4)
+                throw new InvalidDataException ("Incomplete Silky AI6WIN ARC header.");
+            return (uint)data[0] | ((uint)data[1] << 8) |
+                   ((uint)data[2] << 16) | ((uint)data[3] << 24);
+        }
+    }
+
+    internal sealed class SilkyAI6ArcIndexReader
+    {
+        readonly ArcView m_file;
+        readonly long m_index_end;
+        readonly List<Entry> m_dir = new List<Entry>();
+        static readonly System.Text.Encoding NameEncoding = Encodings.cp932.WithFatalFallback();
+
+        public SilkyAI6ArcIndexReader (ArcView file, long indexEnd)
+        {
+            m_file = file;
+            m_index_end = indexEnd;
+        }
+
+        public List<Entry> Read ()
+        {
+            long indexOffset = 4;
+            while (indexOffset < m_index_end)
+            {
+                // Each record: 1-byte encoded-name length, name bytes,
+                // compressed size, unpacked size and absolute data offset.
+                // The three DWORD values are big-endian.
+                if (m_index_end - indexOffset < 14)
+                    return null;
+
+                int nameLength = m_file.View.ReadByte (indexOffset++);
+                if (0 == nameLength || m_index_end - indexOffset < nameLength + 12)
+                    return null;
+
+                byte[] encodedName = new byte[nameLength];
+                if (m_file.View.Read (indexOffset, encodedName, 0, (uint)nameLength) != nameLength)
+                    return null;
+                indexOffset += nameLength;
+
+                string name = DecryptName (encodedName);
+                if (null == name)
+                    return null;
+
+                uint packedSize = ReadUInt32BE (indexOffset);
+                uint unpackedSize = ReadUInt32BE (indexOffset + 4);
+                uint dataOffset = ReadUInt32BE (indexOffset + 8);
+                indexOffset += 12;
+
+                if (unpackedSize > int.MaxValue)
+                    return null;
+                if ((0 == packedSize && 0 != unpackedSize) ||
+                    (packedSize != unpackedSize && 0 == unpackedSize))
+                    return null;
+                if (dataOffset < m_index_end || dataOffset > m_file.MaxOffset ||
+                    packedSize > m_file.MaxOffset - dataOffset)
+                    return null;
+
+                var entry = FormatCatalog.Instance.Create<PackedEntry> (name);
+                entry.Offset = dataOffset;
+                entry.Size = packedSize;
+                entry.UnpackedSize = unpackedSize;
+                // The reference SilkyArc reader decompresses only when the
+                // stored and unpacked sizes differ; equal sizes are raw data.
+                entry.IsPacked = packedSize != unpackedSize;
+                m_dir.Add (entry);
+            }
+
+            // The index must end exactly on a complete record boundary.
+            return indexOffset == m_index_end ? m_dir : null;
+        }
+
+        static string DecryptName (byte[] encoded)
+        {
+            var decoded = new byte[encoded.Length];
+            for (int i = encoded.Length - 1; i >= 0; --i)
+            {
+                // SilkyArc decrypts from right to left, adding 1, 2, 3...
+                // with unsigned-byte wraparound.
+                decoded[i] = unchecked((byte)(encoded[i] + encoded.Length - i));
+            }
+
+            string name;
+            try
+            {
+                name = NameEncoding.GetString (decoded);
+            }
+            catch (System.Text.DecoderFallbackException)
+            {
+                return null;
+            }
+            if (string.IsNullOrWhiteSpace (name) || name.IndexOf ('\0') >= 0)
+                return null;
+
+            name = name.Replace ('\\', '/');
+            if (!ArchiveFormat.IsValidEntryName (name) || name.StartsWith ("/", StringComparison.Ordinal))
+                return null;
+
+            // Reject absolute paths, drive prefixes and traversal segments.
+            string[] components = name.Split ('/');
+            foreach (string component in components)
+            {
+                if (0 == component.Length || "." == component || ".." == component)
+                    return null;
+            }
+            if (components[0].IndexOf (':') >= 0)
+                return null;
+            foreach (char c in name)
+            {
+                if (char.IsControl (c))
+                    return null;
+            }
+            return name;
+        }
+
+        uint ReadUInt32BE (long offset)
+        {
+            byte[] data = m_file.View.ReadBytes (offset, 4);
+            if (data.Length != 4)
+                throw new InvalidDataException ("Incomplete Silky AI6WIN ARC index.");
+            return ((uint)data[0] << 24) | ((uint)data[1] << 16) |
+                   ((uint)data[2] << 8) | data[3];
+        }
+    }
+
 }
