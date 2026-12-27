@@ -597,7 +597,8 @@ namespace GameRes.Formats.Silky
         {
             if (variableIndex)
                 return extension == "mes" || extension == "lib" || extension == "area" ||
-                       extension == "bin" || extension == "brt";
+                       extension == "bin" || extension == "brt" || extension == "hlg" ||
+                       extension == "map" || extension == "mp3";
             return extension == "mes" || extension == "lib" || extension == "area" ||
                    extension == "ax" || extension == "bin" || extension == "mov";
         }
