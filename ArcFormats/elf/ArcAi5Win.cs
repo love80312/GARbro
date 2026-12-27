@@ -195,4 +195,276 @@ namespace GameRes.Formats.Elf
 
         static readonly int[] NameLengths = { 0x14, 0x1E, 0x20, 0x100 };
     }
+
+    /// <summary>
+    /// AI6WIN uses a different ARC index layout from AI5WIN. Keep this opener
+    /// independent of ArcAI5Opener so the existing AI5 scheme detection stays
+    /// unchanged.
+    /// </summary>
+    [Export(typeof(ArchiveFormat))]
+    public class ArcAI6Opener : ArchiveFormat
+    {
+        const int NameFieldSize = 260;
+        const int RecordSize = NameFieldSize + 12;
+
+        public override string Tag { get { return "ARC/AI6WIN"; } }
+        public override string Description { get { return "AI6WIN engine resource archive"; } }
+        public override uint Signature { get { return 0; } }
+        public override bool IsHierarchic { get { return true; } }
+        public override bool CanWrite { get { return false; } }
+
+        public ArcAI6Opener ()
+        {
+            // AI6WIN archives conventionally use .arc. Signature is zero, so
+            // TryOpen performs strict structural validation before accepting it.
+            Extensions = new string[] { "arc" };
+        }
+
+        public override ArcFile TryOpen (ArcView file)
+        {
+            if (file.MaxOffset < 4)
+                return null;
+
+            // AI6WIN's entry count is a little-endian 32-bit integer.
+            int count = file.View.ReadInt32 (0);
+            if (!IsSaneCount (count))
+                return null;
+
+            uint indexSize = (uint)count * RecordSize;
+            if (indexSize > file.View.Reserve (4, indexSize))
+                return null;
+
+            long dataOffset = 4L + indexSize;
+            var reader = new Ai6WinArcIndexReader (file, count, dataOffset);
+            var dir = reader.Read();
+            if (null == dir)
+                return null;
+            return new ArcFile (file, this, dir);
+        }
+
+        public override Stream OpenEntry (ArcFile arc, Entry entry)
+        {
+            var packed = entry as PackedEntry;
+            if (null == packed || !packed.IsPacked)
+                return base.OpenEntry (arc, entry);
+
+            var input = arc.File.CreateStream (entry.Offset, entry.Size, entry.Name);
+            try
+            {
+                // The AI6WIN LZSS parameters match GARbro's default LzssStream:
+                // 0x1000-byte frame, zero fill, initial frame position 0xFEE,
+                // LSB-first control flags, and match length 3..18.
+                var decoder = new LzssStream (input);
+                return new Ai6WinLimitedStream (decoder, packed.UnpackedSize);
+            }
+            catch
+            {
+                input.Dispose();
+                throw;
+            }
+        }
+    }
+
+    internal sealed class Ai6WinArcIndexReader
+    {
+        readonly ArcView m_file;
+        readonly int m_count;
+        readonly long m_data_offset;
+        readonly List<Entry> m_dir;
+        readonly byte[] m_record = new byte[NameFieldSize + 12];
+
+        const int NameFieldSize = 260;
+        const int RecordSize = NameFieldSize + 12;
+
+        public Ai6WinArcIndexReader (ArcView file, int count, long dataOffset)
+        {
+            m_file = file;
+            m_count = count;
+            m_data_offset = dataOffset;
+            m_dir = new List<Entry> (count);
+        }
+
+        public List<Entry> Read ()
+        {
+            uint indexOffset = 4;
+            for (int i = 0; i < m_count; ++i)
+            {
+                m_file.View.Read (indexOffset, m_record, 0, RecordSize);
+
+                string name = DecryptName (m_record);
+                if (null == name)
+                    return null;
+
+                uint packedSize = ReadUInt32BE (m_record, NameFieldSize);
+                uint unpackedSize = ReadUInt32BE (m_record, NameFieldSize + 4);
+                uint offset = ReadUInt32BE (m_record, NameFieldSize + 8);
+
+                // GARbro's seekable-entry helpers use Int32 capacities. Reject
+                // impossible sizes and every offset/size range outside the ARC.
+                if (unpackedSize > int.MaxValue)
+                    return null;
+                if ((packedSize == 0 && unpackedSize != 0) ||
+                    (packedSize != unpackedSize && unpackedSize == 0))
+                    return null;
+                if (offset < m_data_offset || offset > m_file.MaxOffset ||
+                    packedSize > m_file.MaxOffset - offset)
+                    return null;
+
+                var entry = FormatCatalog.Instance.Create<PackedEntry> (name);
+                entry.Offset = offset;
+                entry.Size = packedSize;
+                entry.UnpackedSize = unpackedSize;
+                // The AI6WIN reference implementation uses size inequality as
+                // its compression flag; equal sizes are stored verbatim.
+                entry.IsPacked = packedSize != unpackedSize;
+                m_dir.Add (entry);
+
+                indexOffset += RecordSize;
+            }
+            return m_dir;
+        }
+
+        static string DecryptName (byte[] record)
+        {
+            int length = NameFieldSize;
+            while (length > 0 && 0 == record[length - 1])
+                --length;
+            if (0 == length)
+                return null;
+
+            var nameBytes = new byte[length];
+            for (int i = 0; i < length; ++i)
+            {
+                // The last encoded byte is adjusted by 2, the preceding one
+                // by 3, and so on. Arithmetic intentionally wraps at 8 bits.
+                int key = length - i + 1;
+                int decoded = record[i] - key;
+                if (decoded < 0)
+                    return null;
+                nameBytes[i] = (byte)decoded;
+            }
+
+            string name = Encodings.cp932.GetString (nameBytes);
+            if (string.IsNullOrWhiteSpace (name) || name.IndexOf ('\0') >= 0)
+                return null;
+
+            name = name.Replace ('\\', '/');
+            if (!ArchiveFormat.IsValidEntryName (name) || name.StartsWith ("/", StringComparison.Ordinal))
+                return null;
+
+            // Do not accept paths that could escape the extraction directory.
+            string[] components = name.Split ('/');
+            foreach (string component in components)
+            {
+                if ("." == component || ".." == component || component.Length == 0)
+                    return null;
+            }
+            if (components[0].EndsWith (":", StringComparison.Ordinal))
+                return null;
+            return name;
+        }
+
+        static uint ReadUInt32BE (byte[] data, int offset)
+        {
+            return ((uint)data[offset] << 24) |
+                   ((uint)data[offset + 1] << 16) |
+                   ((uint)data[offset + 2] << 8) |
+                    (uint)data[offset + 3];
+        }
+    }
+
+    /// <summary>
+    /// Bounds decompression to the uncompressed size recorded in the AI6WIN
+    /// directory and reports truncated streams instead of silently exporting
+    /// incomplete data.
+    /// </summary>
+    internal sealed class Ai6WinLimitedStream : Stream
+    {
+        readonly Stream m_input;
+        readonly long m_length;
+        long m_remaining;
+        bool m_disposed;
+
+        public Ai6WinLimitedStream (Stream input, uint length)
+        {
+            m_input = input;
+            m_length = length;
+            m_remaining = length;
+        }
+
+        public override bool CanRead { get { return !m_disposed && m_input.CanRead; } }
+        public override bool CanSeek { get { return false; } }
+        public override bool CanWrite { get { return false; } }
+        public override long Length { get { return m_length; } }
+        public override long Position
+        {
+            get { return m_length - m_remaining; }
+            set { throw new NotSupportedException(); }
+        }
+
+        public override int Read (byte[] buffer, int offset, int count)
+        {
+            if (m_disposed)
+                throw new ObjectDisposedException (GetType().FullName);
+            if (null == buffer)
+                throw new ArgumentNullException ("buffer");
+            if (offset < 0 || count < 0 || buffer.Length - offset < count)
+                throw new ArgumentOutOfRangeException();
+            if (0 == count)
+                return 0;
+            if (0 == m_remaining)
+            {
+                ValidateEnd();
+                return 0;
+            }
+
+            int requested = (int)Math.Min ((long)count, m_remaining);
+            int read = m_input.Read (buffer, offset, requested);
+            if (read <= 0)
+                throw new InvalidDataException ("AI6WIN LZSS data ended before the declared unpacked size.");
+            m_remaining -= read;
+            if (0 == m_remaining)
+                ValidateEnd();
+            return read;
+        }
+
+        void ValidateEnd ()
+        {
+            // The reference tool checks the fully decompressed length. Probe
+            // once beyond the declared size so malformed streams cannot be
+            // silently truncated to a seemingly valid result.
+            if (-1 != m_input.ReadByte())
+                throw new InvalidDataException ("AI6WIN LZSS data exceeds the declared unpacked size.");
+        }
+
+        public override void Flush ()
+        {
+        }
+
+        public override long Seek (long offset, SeekOrigin origin)
+        {
+            throw new NotSupportedException();
+        }
+
+        public override void SetLength (long value)
+        {
+            throw new NotSupportedException();
+        }
+
+        public override void Write (byte[] buffer, int offset, int count)
+        {
+            throw new NotSupportedException();
+        }
+
+        protected override void Dispose (bool disposing)
+        {
+            if (!m_disposed)
+            {
+                if (disposing)
+                    m_input.Dispose();
+                m_disposed = true;
+            }
+            base.Dispose (disposing);
+        }
+    }
 }
