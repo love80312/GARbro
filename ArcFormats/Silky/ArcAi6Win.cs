@@ -228,9 +228,10 @@ namespace GameRes.Formats.Silky
         internal static bool IsValidEntryRange (ArcView file, long indexEnd, uint offset,
                                                 uint packedSize, uint unpackedSize)
         {
-            // Both the stored range and the decoded range are materialized by
-            // GARbro helpers that use Int32 lengths/capacities.
-            if (packedSize > int.MaxValue || unpackedSize > int.MaxValue)
+            // The stored member is streamed directly from ArcView and its
+            // length is UInt32; only the decoded size is constrained by the
+            // existing seekable-entry helpers that allocate Int32 capacities.
+            if (unpackedSize > int.MaxValue)
                 return false;
             if ((packedSize == 0 && unpackedSize != 0) ||
                 (packedSize != unpackedSize && unpackedSize == 0))
@@ -242,9 +243,15 @@ namespace GameRes.Formats.Silky
 
         internal static string DecodeFixedName (byte[] record, int fieldSize)
         {
-            int length = Array.IndexOf<byte> (record, 0, 0, fieldSize);
-            if (length < 0)
-                length = fieldSize;
+            // The fixed field is zero-padded. Trim padding from the end rather
+            // than stopping at the first zero: an encrypted CP932 byte inside
+            // the name may itself wrap to 0x00. This also preserves the
+            // trailing-padding behavior of the earlier AI6WIN opener.
+            // Fixed-width names use CP932's normal replacement fallback; the
+            // length-prefixed Silky index keeps its strict decoder below.
+            int length = fieldSize;
+            while (length > 0 && 0 == record[length - 1])
+                --length;
             if (0 == length)
                 return null;
 
@@ -254,7 +261,7 @@ namespace GameRes.Formats.Silky
                 int key = length - i + 1;
                 decoded[i] = unchecked ((byte)(record[i] - key));
             }
-            return ValidateName (NameEncoding.GetString (decoded));
+            return ValidateName (Encodings.cp932.GetString (decoded));
         }
 
         internal static string DecodeVariableName (byte[] encoded)
@@ -275,30 +282,31 @@ namespace GameRes.Formats.Silky
             string[] components = name.Split ('/');
             foreach (string component in components)
             {
-                if (component.Length == 0 || component == "." || component == ".." || component.IndexOf (':') >= 0)
+                if (component.Length == 0 || component == "." || component == "..")
                     return null;
-                foreach (char c in component)
-                {
-                    if (char.IsControl (c) || VFS.InvalidFileNameChars.Contains (c))
-                        return null;
-                }
             }
+            if (components[0].IndexOf (':') >= 0)
+                return null;
+            foreach (char c in name)
+            {
+                if (char.IsControl (c))
+                    return null;
+            }
+            // Do not reject every Windows-reserved filename character at the
+            // archive-recognition stage. Some legacy archives contain such
+            // names and GARbro historically accepted them; extraction can
+            // still report an OS-level path error for an individual member.
             return name;
         }
 
         internal static bool ValidateDirectory (IList<Entry> entries)
         {
-            // GARbro's archive filesystem is case-insensitive and keeps only
-            // the first entry for a duplicate name. Reject collisions rather
-            // than silently dropping a member. Do not reject shared/overlapping
-            // data ranges: some archive formats legitimately alias stored data.
-            var names = new HashSet<string> (StringComparer.OrdinalIgnoreCase);
-            foreach (var entry in entries)
-            {
-                if (!names.Add (entry.Name))
-                    return false;
-            }
-            return true;
+            // Preserve GARbro's historical behavior for duplicate names.
+            // ArchiveFileSystem keeps the first case-insensitive name when it
+            // builds its lookup table; rejecting the entire archive here would
+            // make otherwise readable legacy archives impossible to open.
+            // Shared/overlapping data ranges are also valid in some archives.
+            return null != entries && entries.Count > 0;
         }
 
         internal static uint ReadUInt32LE (ArcView file, long offset)
