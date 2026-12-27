@@ -5,10 +5,10 @@
 // Copyright (C) 2014-2018 by morkt
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to
-// deal in the Software without restriction, including without limitation the
-// rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
-// sell copies of the Software, and to permit persons to whom the Software is
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
 // furnished to do so, subject to the following conditions:
 //
 // The above copyright notice and this permission notice shall be included in
@@ -102,17 +102,17 @@ namespace GARbro.GUI
         internal static IEnumerable<Encoding> GetEncodingList (bool exclude_utf16 = false)
         {
             var list = new HashSet<Encoding>();
-            try 
+            try
             {
                 list.Add(Encoding.Default);
                 var oem = CultureInfo.CurrentCulture.TextInfo.OEMCodePage;
                 list.Add(Encoding.GetEncoding(oem));
-            } 
-            catch (Exception X) 
+            }
+            catch (Exception X)
             {
-                if (X is ArgumentException || X is NotSupportedException) 
+                if (X is ArgumentException || X is NotSupportedException)
                     list.Add(Encoding.GetEncoding(20127)); //default to US-ASCII
-                else 
+                else
                     throw;
             }
             list.Add (Encoding.GetEncoding (932));
@@ -125,7 +125,7 @@ namespace GARbro.GUI
             }
             return list;
         }
- 
+
         private void OnEncodingSelect (object sender, SelectionChangedEventArgs e)
         {
             var enc = this.EncodingChoice.SelectedItem as Encoding;
@@ -164,7 +164,9 @@ namespace GARbro.GUI
 
         bool IsPreviewPossible (Entry entry)
         {
-            return "image" == entry.Type || "script" == entry.Type
+            bool isMes = ".mes" == Path.GetExtension (entry.Name).ToLowerInvariant()
+                && entry.Size <= 0xFFFFFF;
+            return "image" == entry.Type || "script" == entry.Type || isMes
                 || (string.IsNullOrEmpty (entry.Type) && entry.Size < 0x100000);
         }
 
@@ -207,14 +209,26 @@ namespace GARbro.GUI
             try
             {
                 binary = VFS.OpenBinaryStream (preview.Entry);
-                var script = ".mes" == Path.GetExtension (preview.Entry.Name).ToLowerInvariant()
-                    ? ScriptFormat.FindFormat (binary) : null;
-                if (null != script && "SILKY/MES" == script.Tag)
+                bool isMes = ".mes" == Path.GetExtension (preview.Entry.Name).ToLowerInvariant();
+                if (isMes)
                 {
-                    file = script.ConvertFrom (binary);
-                    EncodingChoice.SelectedItem = Encoding.UTF8;
+                    // A zero-message MES is a code/resource loader, not a dialogue
+                    // script. Show a read-only disassembly here; do not route it
+                    // through the N=/T= translator or create a translation sidecar.
+                    file = SilkyMesCodePreview.TryCreate (binary);
+                    if (null != file)
+                        EncodingChoice.SelectedItem = Encoding.UTF8;
+                    else
+                    {
+                        var script = ScriptFormat.FindFormat (binary);
+                        if (null != script && "SILKY/MES" == script.Tag)
+                        {
+                            file = script.ConvertFrom (binary);
+                            EncodingChoice.SelectedItem = Encoding.UTF8;
+                        }
+                    }
                 }
-                else
+                if (null == file)
                 {
                     binary.Position = 0;
                     file = binary.AsStream;
@@ -273,7 +287,7 @@ namespace GARbro.GUI
         {
             if (bitmap.DpiX != Desktop.DpiX || bitmap.DpiY != Desktop.DpiY)
             {
-                int stride = bitmap.PixelWidth * ((bitmap.Format.BitsPerPixel + 7) / 8); 
+                int stride = bitmap.PixelWidth * ((bitmap.Format.BitsPerPixel + 7) / 8);
                 var pixels = new byte[stride*bitmap.PixelHeight];
                 bitmap.CopyPixels (pixels, stride, 0);
                 var fixed_bitmap = BitmapSource.Create (bitmap.PixelWidth, bitmap.PixelHeight,
@@ -355,6 +369,484 @@ namespace GARbro.GUI
             if (null == image || !DownScaleImage.Get<bool>())
                 return;
             SetImageScaleMode (image.Width > e.NewSize.Width || image.Height > e.NewSize.Height);
+        }
+    }
+
+    /// <summary>
+    /// Read-only best-effort disassembly for Silky MES files whose message
+    /// count is zero. A zero-message header does not identify the dialect, so
+    /// AI6WIN v0, AI6WIN v1 and PLUS are displayed as separate candidates.
+    /// This helper is deliberately confined to the preview path: it does not
+    /// participate in ScriptFormat detection, extraction sidecars or reassembly.
+    /// </summary>
+    internal static class SilkyMesCodePreview
+    {
+        const int MaxPreviewBytes = 0xFFFFFF;
+        const int MaxInstructions = 20000;
+        const int MaxStringBytes = 0x100000;
+        static readonly Encoding Cp932 = Encoding.GetEncoding (932);
+        static readonly Encoding Utf8NoBom = new UTF8Encoding (false, true);
+
+        enum CandidateDialect
+        {
+            Ai6WinV0,
+            Ai6WinV1,
+            Plus,
+        }
+
+        sealed class CandidateResult
+        {
+            public string Title;
+            public int CodeOffset;
+            public int InstructionCount;
+            public int KnownInstructionCount;
+            public int StringCount;
+            public int PushStringCount;
+            public bool IsComplete = true;
+            public string Error;
+            public string Listing;
+        }
+
+        sealed class OperandInfo
+        {
+            public int End;
+            public char Kind;
+            public uint UIntValue;
+            public byte ByteValue;
+            public byte[] StringBytes;
+        }
+
+        internal static Stream TryCreate (IBinaryStream binary)
+        {
+            if (null == binary)
+                return null;
+            Stream input = binary.AsStream;
+            if (null == input || !input.CanSeek || input.Length < 9 || input.Length > MaxPreviewBytes)
+                return null;
+
+            long oldPosition = input.Position;
+            try
+            {
+                input.Position = 0;
+                var header = new byte[8];
+                if (input.Read (header, 0, header.Length) != header.Length || ReadUInt32LE (header, 0) != 0)
+                    return null;
+
+                input.Position = 0;
+                byte[] data;
+                using (var copy = new MemoryStream())
+                {
+                    input.CopyTo (copy);
+                    data = copy.ToArray();
+                }
+                if (data.Length < 9 || ReadUInt32LE (data, 0) != 0)
+                    return null;
+
+                // AI6WIN stores only the message-count DWORD, so code may start
+                // at 0x04. PLUS has a second special-count DWORD and starts at
+                // 0x08 when that count is zero. Neither can be proven from a
+                // zero-message header, therefore both positions are tested.
+                CandidateResult ai6V0 = Disassemble (data, 4, CandidateDialect.Ai6WinV0);
+                CandidateResult ai6V1 = Disassemble (data, 4, CandidateDialect.Ai6WinV1);
+                CandidateResult plus = ReadUInt32LE (data, 4) == 0
+                    ? Disassemble (data, 8, CandidateDialect.Plus) : null;
+
+                if (!IsPlausible (ai6V0) && !IsPlausible (ai6V1) && !IsPlausible (plus))
+                    return null;
+
+                string text = BuildReport (data, ai6V0, ai6V1, plus);
+                byte[] body = Utf8NoBom.GetBytes (text);
+                byte[] preamble = Encoding.UTF8.GetPreamble();
+                var result = new byte[preamble.Length + body.Length];
+                Buffer.BlockCopy (preamble, 0, result, 0, preamble.Length);
+                Buffer.BlockCopy (body, 0, result, preamble.Length, body.Length);
+                return new MemoryStream (result, false);
+            }
+            finally
+            {
+                input.Position = oldPosition;
+            }
+        }
+
+        static bool IsPlausible (CandidateResult candidate)
+        {
+            return null != candidate && candidate.InstructionCount >= 3 && candidate.PushStringCount > 0;
+        }
+
+        static string BuildReport (byte[] data, CandidateResult ai6V0,
+                                   CandidateResult ai6V1, CandidateResult plus)
+        {
+            var output = new StringBuilder();
+            output.AppendLine ("GARbro Silky MES 零訊息指令檢視 v1");
+            output.AppendLine ("訊息數量：0");
+            output.AppendLine ("模式：唯讀預覽；不會輸出 N=/T= 翻譯文字，也不會參與 MES 回填。");
+            output.AppendLine ("注意：零訊息標頭沒有足夠資訊確認引擎版本，以下均為候選解析，不代表已確認的指令格式。");
+            output.AppendLine ("位址以原始 MES 檔案的位元組偏移表示；未知指令會以 DB 顯示。");
+            output.AppendLine();
+
+            AppendCandidate (output, data, ai6V0);
+            AppendCandidate (output, data, ai6V1);
+            if (null != plus)
+                AppendCandidate (output, data, plus);
+            return output.ToString();
+        }
+
+        static void AppendCandidate (StringBuilder output, byte[] data, CandidateResult candidate)
+        {
+            if (null == candidate)
+                return;
+            output.AppendLine ("============================================================");
+            output.AppendFormat ("候選解析：{0}；程式碼起點 0x{1:X8}\n", candidate.Title, candidate.CodeOffset);
+            output.AppendFormat ("指令數：{0}；已識別指令：{1}；字串：{2}（PUSH_STR：{3}）\n",
+                candidate.InstructionCount, candidate.KnownInstructionCount,
+                candidate.StringCount, candidate.PushStringCount);
+            if (!candidate.IsComplete)
+                output.AppendFormat ("解析中止：{0}\n", candidate.Error ?? "超過預覽限制。");
+            if (!IsPlausible (candidate))
+            {
+                output.AppendLine ("此起點未通過基本檢查，僅供比對，不應視為有效反組譯。");
+                AppendHexPreview (output, data, candidate.CodeOffset);
+            }
+            else
+                output.AppendLine (candidate.Listing ?? string.Empty);
+            output.AppendLine();
+        }
+
+        static void AppendHexPreview (StringBuilder output, byte[] data, int offset)
+        {
+            int length = Math.Min (64, Math.Max (0, data.Length - offset));
+            for (int i = 0; i < length; i += 16)
+            {
+                int count = Math.Min (16, length - i);
+                output.AppendFormat ("{0:X8}  ", offset + i);
+                for (int j = 0; j < count; ++j)
+                    output.AppendFormat ("{0:X2} ", data[offset + i + j]);
+                output.AppendLine();
+            }
+        }
+
+        static CandidateResult Disassemble (byte[] data, int codeOffset, CandidateDialect dialect)
+        {
+            var result = new CandidateResult
+            {
+                CodeOffset = codeOffset,
+                Title = dialect == CandidateDialect.Ai6WinV0 ? "AI6WIN v0（起點 0x04）"
+                    : dialect == CandidateDialect.Ai6WinV1 ? "AI6WIN v1（起點 0x04）"
+                    : "Silky PLUS（第二標頭值為 0；起點 0x08）",
+            };
+            var listing = new StringBuilder();
+            int position = codeOffset;
+            while (position < data.Length)
+            {
+                if (result.InstructionCount >= MaxInstructions)
+                {
+                    result.IsComplete = false;
+                    result.Error = "達到每個候選解析的指令數上限。";
+                    break;
+                }
+
+                int start = position;
+                byte opcode = data[position++];
+                OperandInfo operand;
+                if (!TryReadOperand (data, start, opcode, dialect, ref position, out operand))
+                {
+                    result.IsComplete = false;
+                    result.Error = string.Format ("位移 0x{0:X8} 的指令運算元不完整或字串未終止。", start);
+                    break;
+                }
+
+                ++result.InstructionCount;
+                string mnemonic = GetMnemonic (opcode, dialect);
+                if (null != mnemonic)
+                    ++result.KnownInstructionCount;
+                if (operand != null && operand.Kind == 'S')
+                {
+                    ++result.StringCount;
+                    if (opcode == 0x33)
+                        ++result.PushStringCount;
+                }
+
+                if (listing.Length < 4 * 1024 * 1024)
+                    AppendInstruction (listing, data, start, position, opcode, mnemonic, operand, dialect, codeOffset);
+                else
+                {
+                    result.IsComplete = false;
+                    result.Error = "預覽文字達到 4 MiB 上限，後續指令未列出。";
+                    break;
+                }
+            }
+            result.Listing = listing.ToString();
+            return result;
+        }
+
+        static bool TryReadOperand (byte[] data, int instructionOffset, byte opcode,
+                                    CandidateDialect dialect, ref int position, out OperandInfo operand)
+        {
+            operand = null;
+            char kind = GetOperandKind (opcode, dialect);
+            if (kind == '\0')
+                return true;
+
+            var value = new OperandInfo { Kind = kind };
+            if (kind == 'S')
+            {
+                int start = position;
+                while (position < data.Length && data[position] != 0)
+                {
+                    if (position - start >= MaxStringBytes)
+                        return false;
+                    ++position;
+                }
+                if (position >= data.Length)
+                    return false;
+                int length = position - start;
+                value.StringBytes = new byte[length];
+                if (length > 0)
+                    Buffer.BlockCopy (data, start, value.StringBytes, 0, length);
+                ++position; // NUL terminator.
+            }
+            else if (kind == 'B')
+            {
+                if (position >= data.Length)
+                    return false;
+                value.ByteValue = data[position++];
+            }
+            else if (kind == 'I' || kind == 'A')
+            {
+                if (position > data.Length - 4)
+                    return false;
+                value.UIntValue = ReadUInt32BE (data, position);
+                position += 4;
+            }
+            value.End = position;
+            operand = value;
+            return true;
+        }
+
+        static char GetOperandKind (byte opcode, CandidateDialect dialect)
+        {
+            if (opcode == 0x0A || opcode == 0x0B || opcode == 0x33)
+                return 'S';
+            if (opcode == 0x14 || opcode == 0x15 || opcode == 0x16)
+                return 'A';
+            if (opcode == 0x19)
+                return 'I';
+            if (opcode == 0x32)
+                return 'I';
+
+            if (dialect == CandidateDialect.Plus)
+            {
+                if (opcode == 0x1A) return 'I';
+                if (opcode == 0x1B) return 'A';
+                if (opcode == 0x1C) return 'B';
+            }
+            else
+            {
+                if (opcode == 0x1A) return 'A';
+                if (opcode == 0x1B) return 'B';
+                if (dialect == CandidateDialect.Ai6WinV1 && (opcode == 0x10 || opcode == 0x36))
+                    return 'B';
+            }
+            return '\0';
+        }
+
+        static string GetMnemonic (byte opcode, CandidateDialect dialect)
+        {
+            switch (opcode)
+            {
+            case 0x00: return "YIELD";
+            case 0x01: return "RETURN";
+            case 0x02: return "LGDLOB1_I8";
+            case 0x03: return "LGDLOB2_I16";
+            case 0x04: return "LGDLOB3_VAR";
+            case 0x05: return "LGDLOB4_VAR";
+            case 0x06: return "LDLOC_VAR";
+            case 0x07: return "LGDLOB5_I8";
+            case 0x08: return "LGDLOB5_I16";
+            case 0x09: return "LGDLOB5_I32";
+            case 0x0A: return "STR_PRIMARY";
+            case 0x0B: return "STR_SUPPLEMENT";
+            case 0x0C: return "STGLOB1_I8";
+            case 0x0D: return "STGLOB2_I16";
+            case 0x0E: return "STGLOB3_VAR";
+            case 0x0F: return "STGLOB4_VAR";
+            case 0x10: return "STLOC_VAR";
+            case 0x11: return "STGLOB5_I8";
+            case 0x12: return "STGLOB6_I16";
+            case 0x13: return "STGLOB7_I32";
+            case 0x14: return "JUMP_IF_ZERO";
+            case 0x15: return "JUMP";
+            case 0x16: return "LIBREG";
+            case 0x17: return "LIBCALL";
+            case 0x18: return "SYSCALL";
+            case 0x19: return "MESSAGE";
+            case 0x1A: return dialect == CandidateDialect.Plus ? "CHOICE_VALUE" : "CHOICE";
+            case 0x1B: return dialect == CandidateDialect.Plus ? "ADDRESS_1B" : "ESCAPE";
+            case 0x1C: return dialect == CandidateDialect.Plus ? "ESCAPE" : null;
+            case 0x1D: return "RESERVED_1D";
+            case 0x32: return "PUSH_INT32";
+            case 0x33: return "PUSH_STR";
+            case 0x34: return "ADD";
+            case 0x35: return "SUB";
+            case 0x36: return "MUL";
+            case 0x37: return "DIV";
+            case 0x38: return "MOD";
+            case 0x39: return "RAND";
+            case 0x3A: return "LOGICAL_AND";
+            case 0x3B: return "LOGICAL_OR";
+            case 0x3C: return "BINARY_AND";
+            case 0x3D: return "BINARY_OR";
+            case 0x3E: return "LT";
+            case 0x3F: return "GT";
+            case 0x40: return "LE";
+            case 0x41: return "GE";
+            case 0x42: return "EQ";
+            case 0x43: return "NEQ";
+            case 0xFA: return "NOP_FA";
+            case 0xFB: return "NOP_FB";
+            case 0xFC: return "NOP_FC";
+            case 0xFD: return "NOP_FD";
+            case 0xFE: return "NOP_FE";
+            case 0xFF: return "LINE";
+            default: return null;
+            }
+        }
+
+        static void AppendInstruction (StringBuilder output, byte[] data, int start, int end,
+                                       byte opcode, string mnemonic, OperandInfo operand,
+                                       CandidateDialect dialect, int codeOffset)
+        {
+            output.AppendFormat ("{0:X8}  ", start);
+            int previewEnd = Math.Min (end, start + 20);
+            for (int i = start; i < previewEnd; ++i)
+                output.AppendFormat ("{0:X2} ", data[i]);
+            if (end > previewEnd)
+                output.Append ("... ");
+            if (null == mnemonic)
+                output.AppendFormat ("DB 0x{0:X2}", opcode);
+            else
+                output.Append (mnemonic);
+
+            if (operand != null)
+            {
+                output.Append ("  ");
+                if (operand.Kind == 'S')
+                {
+                    string value = DecodeString (operand.StringBytes, opcode, dialect);
+                    output.Append ('"').Append (EscapeString (value)).Append ('"');
+                    output.AppendFormat ("  [長度={0}]", operand.StringBytes.Length);
+                }
+                else if (operand.Kind == 'B')
+                    output.AppendFormat ("0x{0:X2}", operand.ByteValue);
+                else if (operand.Kind == 'I')
+                    output.AppendFormat ("{0} (0x{1:X8})", unchecked ((int)operand.UIntValue), operand.UIntValue);
+                else if (operand.Kind == 'A')
+                {
+                    long target = (long)codeOffset + operand.UIntValue;
+                    output.AppendFormat ("相對值=0x{0:X8}，候選目標=0x{1:X8}", operand.UIntValue, target);
+                }
+            }
+            output.AppendLine();
+        }
+
+        static string DecodeString (byte[] bytes, byte opcode, CandidateDialect dialect)
+        {
+            if (null == bytes || bytes.Length == 0)
+                return string.Empty;
+            if (dialect == CandidateDialect.Plus && opcode == 0x0A)
+            {
+                byte[] decoded;
+                if (TryDecodePlusPrimary (bytes, out decoded))
+                    return Cp932.GetString (decoded);
+                return "[0x0A 原始資料] " + FormatHex (bytes, 32);
+            }
+            return Cp932.GetString (bytes);
+        }
+
+        static bool TryDecodePlusPrimary (byte[] input, out byte[] output)
+        {
+            var decoded = new List<byte> (input.Length * 2);
+            int position = 0;
+            while (position < input.Length)
+            {
+                byte value = input[position++];
+                if ((value >= 0x81 && value <= 0xA0) || (value >= 0xE0 && value <= 0xF0))
+                {
+                    if (position >= input.Length)
+                    {
+                        output = null;
+                        return false;
+                    }
+                    decoded.Add (value);
+                    decoded.Add (input[position++]);
+                }
+                else
+                {
+                    int number = value - 0x7D62;
+                    decoded.Add (unchecked ((byte)(number >> 8)));
+                    decoded.Add (unchecked ((byte)number));
+                }
+            }
+            output = decoded.ToArray();
+            return true;
+        }
+
+        static string EscapeString (string value)
+        {
+            var output = new StringBuilder();
+            int length = Math.Min (value.Length, 160);
+            for (int i = 0; i < length; ++i)
+            {
+                char c = value[i];
+                switch (c)
+                {
+                case '\\': output.Append ("\\\\"); break;
+                case '"': output.Append ("\\\""); break;
+                case '\r': output.Append ("\\r"); break;
+                case '\n': output.Append ("\\n"); break;
+                case '\t': output.Append ("\\t"); break;
+                default:
+                    if (char.IsControl (c))
+                        output.AppendFormat ("\\u{0:X4}", (int)c);
+                    else
+                        output.Append (c);
+                    break;
+                }
+            }
+            if (value.Length > length)
+                output.Append ("…");
+            return output.ToString();
+        }
+
+        static string FormatHex (byte[] data, int maxLength)
+        {
+            int length = Math.Min (data.Length, maxLength);
+            var output = new StringBuilder (length * 3);
+            for (int i = 0; i < length; ++i)
+            {
+                if (i > 0)
+                    output.Append (' ');
+                output.Append (data[i].ToString ("X2"));
+            }
+            if (data.Length > length)
+                output.Append (" …");
+            return output.ToString();
+        }
+
+        static uint ReadUInt32LE (byte[] data, int offset)
+        {
+            if (offset < 0 || offset > data.Length - 4)
+                throw new EndOfStreamException();
+            return (uint)data[offset] | ((uint)data[offset + 1] << 8) |
+                   ((uint)data[offset + 2] << 16) | ((uint)data[offset + 3] << 24);
+        }
+
+        static uint ReadUInt32BE (byte[] data, int offset)
+        {
+            if (offset < 0 || offset > data.Length - 4)
+                throw new EndOfStreamException();
+            return ((uint)data[offset] << 24) | ((uint)data[offset + 1] << 16) |
+                   ((uint)data[offset + 2] << 8) | data[offset + 3];
         }
     }
 }
